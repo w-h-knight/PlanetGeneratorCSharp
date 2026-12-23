@@ -219,7 +219,7 @@ public static class Shaders
             float spiralWisps = fbm(dir * 26.0 - flowOffset * 1.8 + vec3(baseWisps * 0.55));
             float wisps = baseWisps * 0.60 + spiralWisps * 0.40;
 
-            float density = smoothstep(0.28, 0.86, cover * (0.58 + 0.82 * wisps));
+            float density = smoothstep(0.36, 0.88, cover * (0.50 + 0.85 * wisps));
             if (density <= 0.02) discard;
 
             // Storm clouds darken when actively precipitating

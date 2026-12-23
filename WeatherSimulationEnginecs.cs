@@ -278,6 +278,8 @@ public class WeatherSimulationEngine
                     vNext -= uphill * (headOn * Math.Clamp(elev * 1.1f, 0f, 0.70f));
                 }
             }
+            if (!float.IsFinite(vNext.X) || !float.IsFinite(vNext.Y) || !float.IsFinite(vNext.Z))
+                vNext = Vector3.Zero;
 
             _nextWind[i] = vNext;
         });
@@ -337,14 +339,20 @@ public class WeatherSimulationEngine
             float diurnalOffset = sunDot * (constants.DiurnalTempSwingC * 0.5f) * clearSkyFactor * surfaceDamping;
             float tempC = seasonalTemp + diurnalOffset;
             TemperatureC[i] = tempC;
-            // 3. Evaporation vs. Orographic Cloud Condensation & Precipitation
+
+            // 3. Evaporation over oceans & wet ground (driven by vapor deficit: q_sat - q)
+            float pHpa = AirPressureHpa[i];
+
+            // Magnus-Tetens saturation capacity (exponentially higher in warm air, lower in high pressure)
+            float satVapor = 0.24f * MathF.Exp((17.67f * tempC) / (tempC + 243.5f)) * (1013.25f / pHpa);
+            satVapor = Math.Clamp(satVapor, 0.04f, 1.80f);
+
             if (isOcean)
             {
-                float warmth = Math.Clamp((tempC + 10f) / 40f, 0.10f, 1.0f);
-                // Wind speed enhances ocean evaporation (warm, windy seas fuel tropical cyclones)
-                float windEvapBoost = 0.70f + 0.30f * MathF.Min(2.0f, wMag);
-                float maxCap = 0.42f + 0.52f * warmth;
-                incomingMoisture = MathF.Min(maxCap, incomingMoisture + constants.EvaporationRate * 0.26f * warmth * windEvapBoost * effectiveDt);
+                // Evaporation is proportional to the air's dryness (vapor deficit) and wind speed
+                float deficit = MathF.Max(0f, satVapor * 0.82f - incomingMoisture);
+                float windFactor = 0.65f + 0.35f * MathF.Min(2.0f, wMag);
+                incomingMoisture += deficit * constants.EvaporationRate * windFactor * effectiveDt;
             }
             else
             {
@@ -352,34 +360,49 @@ public class WeatherSimulationEngine
                 incomingMoisture += groundEvap;
                 SurfaceWetness[i] = MathF.Max(0f, SurfaceWetness[i] - groundEvap * 1.4f);
             }
-            float tempCapacity = Math.Clamp(0.58f + (tempC + 15f) / 75f, 0.32f, 1.15f);
+
+            // 4. Adiabatic Lifting & Cooling (Orographic slope lift + Low-Pressure ascent vs High-Pressure subsidence)
             float uphillLift = !isOcean
-            ? MathF.Max(0f, Vector3.Dot(wind, -climate.SlopeAspect[i]) * climate.Slope[i] * constants.OrographicLiftStrength * 16f)
-            : 0f;
-            float leewardDry = !isOcean
-            ? MathF.Min(0f, Vector3.Dot(wind, -climate.SlopeAspect[i]) * climate.Slope[i] * constants.RainShadowStrength * 10f)
-            : 0f;
-            // Low pressure systems also draw air upward (cyclonic lift), enhancing cloud formation
-            float cyclonicLift = MathF.Max(0f, (1013.0f - AirPressureHpa[i]) * 0.018f);
-            float relativeHumidity = (incomingMoisture / tempCapacity) + uphillLift + leewardDry + cyclonicLift;
-            float condTarget = Math.Clamp(
-            (relativeHumidity - constants.CloudCondensationThreshold) / (1.02f - constants.CloudCondensationThreshold),
-            0f,
-            1f);
-            float condRate = condTarget > incomingClouds ? 0.30f : 0.14f;
-            float updatedClouds = float.Lerp(incomingClouds, condTarget, Math.Clamp(condRate * effectiveDt, 0f, 1f));
-            float latentCondensation = MathF.Max(0f, updatedClouds - incomingClouds);
-            // 4. Active Rain / Snow & Snowpack Accumulation
-            if (updatedClouds > constants.PrecipitationThreshold)
+                ? MathF.Max(0f, Vector3.Dot(wind, -climate.SlopeAspect[i]) * climate.Slope[i] * constants.OrographicLiftStrength * 18f)
+                : 0f;
+            float leewardDescent = !isOcean
+                ? MathF.Min(0f, Vector3.Dot(wind, -climate.SlopeAspect[i]) * climate.Slope[i] * constants.RainShadowStrength * 12f)
+                : 0f;
+            float synopticVerticalMotion = (1013.0f - pHpa) * 0.14f; // Rising air in lows cools; sinking air in highs warms
+
+            // Effective parcel temperature aloft where condensation occurs
+            float parcelTempC = tempC - (uphillLift + leewardDescent + synopticVerticalMotion);
+            float parcelSat = 0.24f * MathF.Exp((17.67f * parcelTempC) / (parcelTempC + 243.5f)) * (1013.25f / pHpa);
+            parcelSat = Math.Clamp(parcelSat, 0.03f, 1.80f);
+
+            // Excess moisture above 100% Relative Humidity (incomingMoisture > parcelSat) condenses into cloud water
+            float supersaturation = incomingMoisture - parcelSat;
+            float updatedClouds = incomingClouds;
+            float latentCondensation = 0f;
+
+            if (supersaturation > 0f)
             {
-                float precipIntensity = Math.Clamp(
-                (updatedClouds - constants.PrecipitationThreshold) / (1.0f - constants.PrecipitationThreshold),
-                0f,
-                1f);
+                float condensed = supersaturation * Math.Clamp(0.45f * effectiveDt, 0f, 0.85f);
+                incomingMoisture -= condensed;
+                updatedClouds = MathF.Min(1.0f, updatedClouds + condensed * 1.6f);
+                latentCondensation = condensed;
+            }
+            else
+            {
+                float evapClouds = Math.Min(updatedClouds, (-supersaturation) * Math.Clamp(0.30f * effectiveDt, 0f, 0.75f));
+                updatedClouds -= evapClouds;
+                incomingMoisture += evapClouds * 0.5f;
+            }
+
+            // 5. Droplet Coalescence (Autoconversion ~ CloudWater^2) -> Natural Rain & Snow
+            float iceBoost = parcelTempC < 0f ? 1.35f : 1.0f;
+            float precipIntensity = Math.Clamp((updatedClouds * updatedClouds) * 1.15f * iceBoost - 0.12f, 0f, 1f);
+
+            if (precipIntensity > 0.01f)
+            {
                 PrecipitationRate[i] = precipIntensity;
-                float moistureUsed = precipIntensity * 0.18f * effectiveDt;
-                incomingMoisture = MathF.Max(0.05f, incomingMoisture - moistureUsed);
-                updatedClouds = MathF.Max(0f, updatedClouds - precipIntensity * 0.10f * effectiveDt);
+                updatedClouds = MathF.Max(0f, updatedClouds - precipIntensity * 0.22f * effectiveDt);
+
                 if (tempC <= 0.0f)
                 {
                     IsSnowing[i] = true;
@@ -392,7 +415,7 @@ public class WeatherSimulationEngine
                     IsSnowing[i] = false;
                     Interlocked.Increment(ref rainFaces);
                     if (!isOcean)
-                        SurfaceWetness[i] = MathF.Min(1.0f, SurfaceWetness[i] + precipIntensity * 0.14f * effectiveDt);
+                        SurfaceWetness[i] = MathF.Min(1.0f, SurfaceWetness[i] + precipIntensity * 0.16f * effectiveDt);
                 }
             }
             else
@@ -400,14 +423,15 @@ public class WeatherSimulationEngine
                 PrecipitationRate[i] = 0f;
                 IsSnowing[i] = false;
             }
-            // 5. Snowpack Melting Above Freezing
+
+            // 6. Snowpack Melting Above Freezing
             if (!isOcean && SnowpackDepth[i] > 0f && tempC > 0.5f)
             {
                 float melt = MathF.Min(SnowpackDepth[i], (tempC * 0.05f) * constants.SnowMeltRate * effectiveDt);
                 SnowpackDepth[i] -= melt;
                 SurfaceWetness[i] = MathF.Min(1.0f, SurfaceWetness[i] + melt * 0.8f);
             }
-            // 6. Emergent Surface Pressure Tendency (Thermal Heating + Latent Heat Drop + Mass Convergence)
+            // 7. Emergent Surface Pressure Tendency (Thermal Heating + Latent Heat Drop + Mass Convergence)
             float equilibriumP = 1013.0f - (tempC - 12.0f) * 0.35f;
             float latentHeatDrop = latentCondensation * 18.0f + PrecipitationRate[i] * 2.2f * effectiveDt;
             float massAdjustment = netConvergence * 1.4f * effectiveDt;
@@ -415,9 +439,13 @@ public class WeatherSimulationEngine
             + (equilibriumP - AirPressureHpa[i]) * Math.Clamp(0.12f * effectiveDt, 0f, 0.5f)
             - latentHeatDrop
             + massAdjustment;
+            if (!float.IsFinite(newP)) newP = 1013.0f;
+            if (!float.IsFinite(incomingMoisture)) incomingMoisture = 0.5f;
+            if (!float.IsFinite(updatedClouds)) updatedClouds = 0.0f;
+
             _nextPressure[i] = Math.Clamp(newP, 955.0f, 1050.0f);
             _nextMoisture[i] = Math.Clamp(incomingMoisture, 0.02f, 1.25f);
-            _nextClouds[i] = updatedClouds;
+            _nextClouds[i] = Math.Clamp(updatedClouds, 0.0f, 1.0f);
         });
         Array.Copy(_nextPressure, AirPressureHpa, NumFaces);
         Array.Copy(_nextMoisture, AirMoisture, NumFaces);
@@ -451,7 +479,7 @@ public class WeatherSimulationEngine
         AirPressureHpa[i] = 1013.0f - (TemperatureC[i] - 12.0f) * 0.35f;
         AirMoisture[i] = isOcean ? 0.72f : Math.Clamp(climate.AnnualPrecipitation[i] * 0.75f, 0.12f, 0.90f);
         CloudCover[i] = Math.Clamp((AirMoisture[i] - 0.50f) * 1.2f, 0f, 0.80f);
-        PrecipitationRate[i] = CloudCover[i] > constants.PrecipitationThreshold ? 0.35f : 0f;
+        PrecipitationRate[i] = CloudCover[i] > 0.35f ? 0.35f : 0f;
         IsSnowing[i] = PrecipitationRate[i] > 0f && TemperatureC[i] <= 0f;
         SnowpackDepth[i] = (!isOcean && seasonalTemp < -2f) ? Math.Clamp((-seasonalTemp) * 0.06f, 0f, 1.2f) : 0f;
         SurfaceWetness[i] = isOcean ? 1.0f : Math.Clamp(climate.AnnualPrecipitation[i] * 0.5f, 0f, 0.8f);

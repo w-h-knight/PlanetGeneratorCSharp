@@ -116,8 +116,8 @@ public class SimConstants
     public float Lod1RadiusDegrees { get; set; } = 55.0f; // Amortized regional storm advection radius
 
     public float DiurnalTempSwingC { get; set; } = 9.0f; // Day-to-night temperature swing on clear land
-    public float CloudCondensationThreshold { get; set; } = 0.62f; // Relative humidity threshold where clouds form
-    public float PrecipitationThreshold { get; set; } = 0.72f; // Cloud density threshold where rain/snow falls
+    public float CloudCondensationThreshold { get; set; } = 0.64f; // Relative humidity threshold where clouds form
+    public float PrecipitationThreshold { get; set; } = 0.78f; // Cloud density threshold where rain/snow falls
     public float WindTurbulenceStrength { get; set; } = 0.25f; // Local gust & storm swirl intensity
     public float SnowAccumulationRate { get; set; } = 0.04f; // Snowpack buildup per hour below 0°C
     public float SnowMeltRate { get; set; } = 0.03f; // Snowpack melt per hour above 0°C
