@@ -122,6 +122,19 @@ public class WeatherSimulationEngine
         }
 
         UpdateLodRings(FocusDirection, mesh, climate, constants);
+        // Warm up atmosphere for 24 simulated hours so mature cloud bands & pressure lows exist on frame 1
+        bool prevRun = constants.RunWeatherSimulation;
+        float prevScale = constants.WeatherTimeScale;
+        constants.RunWeatherSimulation = true;
+        constants.WeatherTimeScale = 1.0f;
+
+        for (int w = 0; w < 24; w++)
+        {
+            Step(1.0f, mesh, climate, constants);
+        }
+
+        constants.RunWeatherSimulation = prevRun;
+        constants.WeatherTimeScale = prevScale;
     }
 
     public void UpdateLodRings(
@@ -247,7 +260,7 @@ public class WeatherSimulationEngine
             }
 
             // Pressure Gradient Force (-∇P) accelerates air from High -> Low pressure
-            Vector3 accelPressure = -gradP * 0.007f;
+            Vector3 accelPressure = -gradP * 0.028f;
 
             float subStep = Math.Clamp(effectiveDt * 0.35f, 0f, 0.45f);
 
@@ -265,7 +278,8 @@ public class WeatherSimulationEngine
                 ? 0.14f
                 : 0.32f + elev * 0.55f + climate.Slope[i] * 1.6f;
 
-            Vector3 vNext = (vRotated + (accelPressure + seasonalRef * 0.12f) * subStep) / (1.0f + (drag + 0.12f) * subStep);
+            Vector3 vNext = (vRotated + (accelPressure + seasonalRef * 0.25f) * subStep) / (1.0f + (drag + 0.25f) * subStep);
+
 
             // Keep tangent to sphere and deflect around steep mountain barriers
             vNext -= Vector3.Dot(vNext, up) * up;
@@ -325,7 +339,7 @@ public class WeatherSimulationEngine
                 }
                 if (totalWeight > 1e-4f)
                 {
-                    float transport = Math.Clamp(wMag * 0.40f * effectiveDt, 0f, 0.85f);
+                    float transport = Math.Clamp(wMag * 0.95f * effectiveDt, 0f, 0.92f);
                     incomingMoisture = float.Lerp(AirMoisture[i], weightedMoist / totalWeight, transport);
                     incomingClouds = float.Lerp(CloudCover[i], weightedCloud / totalWeight, transport * 0.90f);
                 }
@@ -349,33 +363,34 @@ public class WeatherSimulationEngine
 
             if (isOcean)
             {
-                // Evaporation is proportional to the air's dryness (vapor deficit) and wind speed
-                float deficit = MathF.Max(0f, satVapor * 0.82f - incomingMoisture);
+                // Ocean air charges toward ~84% RH so calm seas stay partly clear while low-pressure troughs condense
+                float deficit = MathF.Max(0f, satVapor * 0.84f - incomingMoisture);
                 float windFactor = 0.65f + 0.35f * MathF.Min(2.0f, wMag);
                 incomingMoisture += deficit * constants.EvaporationRate * windFactor * effectiveDt;
             }
             else
             {
-                float groundEvap = (SurfaceWetness[i] * 0.05f) * Math.Clamp((tempC + 5f) / 35f, 0f, 1f) * effectiveDt;
+                // Forests & wet soil transpire moisture back into passing air masses (evapotranspiration)
+                float groundEvap = (0.04f + SurfaceWetness[i] * 0.08f) * Math.Clamp((tempC + 5f) / 35f, 0f, 1f) * effectiveDt;
                 incomingMoisture += groundEvap;
-                SurfaceWetness[i] = MathF.Max(0f, SurfaceWetness[i] - groundEvap * 1.4f);
+                SurfaceWetness[i] = MathF.Max(0f, SurfaceWetness[i] - groundEvap * 0.8f);
             }
 
-            // 4. Adiabatic Lifting & Cooling (Orographic slope lift + Low-Pressure ascent vs High-Pressure subsidence)
+            // 4. Adiabatic Lifting & Cooling
             float uphillLift = !isOcean
-                ? MathF.Max(0f, Vector3.Dot(wind, -climate.SlopeAspect[i]) * climate.Slope[i] * constants.OrographicLiftStrength * 18f)
+                ? MathF.Max(0f, Vector3.Dot(wind, -climate.SlopeAspect[i]) * climate.Slope[i] * constants.OrographicLiftStrength * 22f)
                 : 0f;
             float leewardDescent = !isOcean
-                ? MathF.Min(0f, Vector3.Dot(wind, -climate.SlopeAspect[i]) * climate.Slope[i] * constants.RainShadowStrength * 12f)
+                ? MathF.Min(0f, Vector3.Dot(wind, -climate.SlopeAspect[i]) * climate.Slope[i] * constants.RainShadowStrength * 14f)
                 : 0f;
-            float synopticVerticalMotion = (1013.0f - pHpa) * 0.14f; // Rising air in lows cools; sinking air in highs warms
 
-            // Effective parcel temperature aloft where condensation occurs
-            float parcelTempC = tempC - (uphillLift + leewardDescent + synopticVerticalMotion);
+            float convectiveLift = MathF.Max(0f, (tempC + 8f) * 0.07f);
+            float synopticVerticalMotion = (1013.0f - pHpa) * 0.55f;
+
+            float parcelTempC = tempC - (convectiveLift + uphillLift + leewardDescent + synopticVerticalMotion);
             float parcelSat = 0.24f * MathF.Exp((17.67f * parcelTempC) / (parcelTempC + 243.5f)) * (1013.25f / pHpa);
             parcelSat = Math.Clamp(parcelSat, 0.03f, 1.80f);
 
-            // Excess moisture above 100% Relative Humidity (incomingMoisture > parcelSat) condenses into cloud water
             float supersaturation = incomingMoisture - parcelSat;
             float updatedClouds = incomingClouds;
             float latentCondensation = 0f;
@@ -384,14 +399,15 @@ public class WeatherSimulationEngine
             {
                 float condensed = supersaturation * Math.Clamp(0.45f * effectiveDt, 0f, 0.85f);
                 incomingMoisture -= condensed;
-                updatedClouds = MathF.Min(1.0f, updatedClouds + condensed * 1.6f);
+                updatedClouds = MathF.Min(1.0f, updatedClouds + condensed * 1.45f);
                 latentCondensation = condensed;
             }
             else
             {
-                float evapClouds = Math.Min(updatedClouds, (-supersaturation) * Math.Clamp(0.30f * effectiveDt, 0f, 0.75f));
+                // Gentle cloud dissipation so storm bands travel deep inland before evaporating
+                float evapClouds = MathF.Min(updatedClouds, (-supersaturation) * Math.Clamp(0.14f * effectiveDt, 0f, 0.45f));
                 updatedClouds -= evapClouds;
-                incomingMoisture += evapClouds * 0.5f;
+                incomingMoisture += evapClouds * 0.6f;
             }
 
             // 5. Droplet Coalescence (Autoconversion ~ CloudWater^2) -> Natural Rain & Snow
