@@ -356,8 +356,7 @@ public static class Program
     {
         //this is the debug panel window that holds the sim controls, sliders, and buttons
         ImGui.SetNextWindowPos(new Vector2(15, 15), ImGuiCond.FirstUseEver);
-        //ImGui.SetNextWindowSize(new Vector2(360, 620), ImGuiCond.Once);
-        ImGui.SetNextWindowSize(new Vector2(360, 960), ImGuiCond.FirstUseEver);
+        ImGui.SetNextWindowSize(new Vector2(360, 920), ImGuiCond.FirstUseEver);
 
         if (ImGui.Begin("Planet Controls"))
         {

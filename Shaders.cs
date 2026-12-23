@@ -160,7 +160,7 @@ public static class Shaders
         #version 330 core
         in vec3 vWorldPos;
         in vec3 vNormal;
-        in vec2 vWeather; // x = CloudCover, y = PrecipitationRate
+        in vec2 vWeather; // x = CloudCover [0..1], y = PrecipitationRate [0..1]
         in vec3 vWind;
 
         uniform vec3 uDirLightDirection;
@@ -205,29 +205,83 @@ public static class Shaders
             return v;
         }
 
+        // Divergence-free 3D curl noise via finite differences for swirling Coriolis eddies
+        vec3 curlNoise3D(vec3 p)
+        {
+            const float e = 0.08;
+            vec3 dx = vec3(e, 0.0, 0.0);
+            vec3 dy = vec3(0.0, e, 0.0);
+            vec3 dz = vec3(0.0, 0.0, e);
+
+            // Three decorrelated scalar potentials
+            vec3 o1 = vec3(17.3, 41.9, 11.2);
+            vec3 o2 = vec3(53.1, 19.7, 83.4);
+            vec3 o3 = vec3(29.8, 71.3, 37.6);
+
+            float p1_y1 = fbm(p + dy + o1), p1_y0 = fbm(p - dy + o1);
+            float p1_z1 = fbm(p + dz + o1), p1_z0 = fbm(p - dz + o1);
+
+            float p2_x1 = fbm(p + dx + o2), p2_x0 = fbm(p - dx + o2);
+            float p2_z1 = fbm(p + dz + o2), p2_z0 = fbm(p - dz + o2);
+
+            float p3_x1 = fbm(p + dx + o3), p3_x0 = fbm(p - dx + o3);
+            float p3_y1 = fbm(p + dy + o3), p3_y0 = fbm(p - dy + o3);
+
+            float x = (p3_y1 - p3_y0) - (p2_z1 - p2_z0);
+            float y = (p1_z1 - p1_z0) - (p3_x1 - p3_x0);
+            float z = (p2_x1 - p2_x0) - (p1_y1 - p1_y0);
+
+            return vec3(x, y, z) / (2.0 * e);
+        }
+
+        // Evaluates curl-warped cloud filaments at a given flow-advected coordinate
+        float sampleCloudField(vec3 dir, vec3 flowShift, float hemiSign)
+        {
+            vec3 basePos = dir * 4.2 - flowShift;
+
+            // Curl vortex distortion twists cloud bands into swirling cyclonic arms
+            vec3 curl = curlNoise3D(basePos * 0.85);
+            // Project curl onto sphere tangent plane and bias rotation by hemisphere Coriolis sign
+            curl -= dot(curl, dir) * dir;
+            vec3 swirledPos = basePos + curl * (0.55 * (0.4 + 0.6 * abs(hemiSign)));
+
+            float macroBand = fbm(swirledPos);
+            float fineWisps = fbm(swirledPos * 2.6 + curl * 0.35);
+            return macroBand * 0.68 + fineWisps * 0.32;
+        }
+
         void main()
         {
-            float cover = vWeather.x;
-            if (cover <= 0.02) discard;
-
             vec3 dir = normalize(vWorldPos);
+            float hemiSign = clamp(dir.y * 2.5, -1.0, 1.0);
 
-            // Advect and curl cloud wisps directly along the local Coriolis wind vector
-            float phase = fract(uTime * 0.04);
-            vec3 flowOffset = vWind * phase * 0.45;
-            float baseWisps = fbm(dir * 12.0 - flowOffset);
-            float spiralWisps = fbm(dir * 26.0 - flowOffset * 1.8 + vec3(baseWisps * 0.55));
-            float wisps = baseWisps * 0.60 + spiralWisps * 0.40;
+            // Dual-phase flow mapping: two half-cycle offset layers cross-fade smoothly
+            // so clouds stream continuously along vWind with zero coordinate stretching
+            float cycleSpeed = uTime * 0.035;
+            float phase0 = fract(cycleSpeed);
+            float phase1 = fract(cycleSpeed + 0.5);
+            float blend = abs(2.0 * phase0 - 1.0); // 0 at phase0=0.5, 1 at phase0=0 or 1
 
-            float density = smoothstep(0.36, 0.88, cover * (0.50 + 0.85 * wisps));
+            vec3 windVec = vWind * 0.65;
+            float field0 = sampleCloudField(dir, windVec * phase0, hemiSign);
+            float field1 = sampleCloudField(dir, windVec * phase1, hemiSign);
+            float cloudStructure = mix(field0, field1, blend);
+
+            // Combine CPU weather moisture/storm signal with global curl-swirled cloud bands
+            // so clear skies open up between swirling cyclone arms and continents get realistic cover
+            float weatherBoost = clamp(vWeather.x * 0.55 + vWeather.y * 0.45, 0.0, 1.0);
+            float combined = cloudStructure * (0.72 + 0.48 * weatherBoost);
+
+            float density = smoothstep(0.54, 0.84, combined);
             if (density <= 0.02) discard;
 
-            // Storm clouds darken when actively precipitating
+            // Storm cores darken slightly where precipitation is active
             vec3 brightCloud = vec3(0.97, 0.98, 1.0);
-            vec3 stormCloud  = vec3(0.56, 0.60, 0.67);
-            vec3 baseCol = mix(brightCloud, stormCloud, clamp(vWeather.y * 1.2, 0.0, 1.0));
+            vec3 stormCloud  = vec3(0.58, 0.62, 0.69);
+            float stormFactor = clamp(vWeather.y * 1.1 + smoothstep(0.72, 0.88, combined) * 0.45, 0.0, 1.0);
+            vec3 baseCol = mix(brightCloud, stormCloud, stormFactor);
 
-            // Soft wrap lighting so clouds stay luminous near the terminator
+            // Soft wrap lighting for smooth day/night terminator transition
             float nDotL = dot(normalize(vNormal), normalize(uDirLightDirection));
             float wrapDiffuse = clamp((nDotL + 0.35) / 1.35, 0.0, 1.0);
             vec3 litColor = baseCol * (uAmbientLightColor * 1.15 + uDirLightColor * wrapDiffuse);
