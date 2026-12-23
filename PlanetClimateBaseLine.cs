@@ -253,9 +253,9 @@ public class PlanetClimateBaseline
             (pressure, smoothPressure) = (smoothPressure, pressure);
         }
 
-        // 2. Integrate Pressure Gradient Force + Coriolis Deflection + Terrain Friction to steady state
+        // 2. Integrate Pressure Gradient Force + Exact Coriolis Rotation + Terrain Friction
         const int relaxationSteps = 36;
-        const float dt = 0.25f;
+        const float dt = 0.20f;
 
         for (int step = 0; step < relaxationSteps; step++)
         {
@@ -264,39 +264,43 @@ public class PlanetClimateBaseline
                 Vector3 up = unitDirs[i];
                 float myP = pressure[i];
 
-                // Compute tangent pressure gradient (∇P) across adjacent faces
+                // True spatial pressure gradient (∇P = ΔP / Δx) across adjacent faces
                 Vector3 gradP = Vector3.Zero;
                 for (int e = 0; e < 3; e++)
                 {
                     int adj = mesh.AdjacentFaces[i * 3 + e];
                     if (adj < 0) continue;
 
-                    float dP = pressure[adj] - myP;
-                    Vector3 toAdj = unitDirs[adj] - up;
-                    toAdj -= Vector3.Dot(toAdj, up) * up;
-                    if (toAdj.LengthSquared() > 1e-8f)
+                    Vector3 diff = unitDirs[adj] - up;
+                    float dist = diff.Length();
+                    if (dist > 1e-5f)
                     {
-                        gradP += Vector3.Normalize(toAdj) * dP;
+                        float dP = (pressure[adj] - myP) / dist;
+                        Vector3 tangentDir = diff - Vector3.Dot(diff, up) * up;
+                        if (tangentDir.LengthSquared() > 1e-8f)
+                        {
+                            gradP += Vector3.Normalize(tangentDir) * dP;
+                        }
                     }
                 }
 
-                // Pressure Gradient Force accelerates air from High -> Low (-∇P)
-                Vector3 accelPressure = -gradP * 0.55f;
+                // Pressure Gradient Force (-∇P)
+                Vector3 accelPressure = -gradP * 0.008f;
 
-                // Coriolis acceleration: f = 2 * Omega * sin(lat), deflecting right in North, left in South
-                Vector3 v = wind[i];
+                // Exact energy-conserving Coriolis rotation around local surface normal (zero artificial energy gain)
                 float coriolisF = 1.65f * MathF.Sin(LatitudeRadians[i]);
-                Vector3 accelCoriolis = -Vector3.Cross(up, v) * coriolisF;
+                Quaternion coriolisRot = Quaternion.CreateFromAxisAngle(up, -coriolisF * dt);
+                Vector3 vRotated = Vector3.Transform(wind[i], coriolisRot);
 
-                // Surface friction: smooth over open ocean, higher over land and mountain ridges
+                // Implicit-style linear drag: v / (1 + drag * dt) is unconditionally stable
                 float elev = MathF.Max(0f, mesh.FaceElevation[i]);
                 float drag = mesh.FaceElevation[i] < 0f
-                    ? 0.16f
-                    : 0.28f + elev * 0.45f + Slope[i] * 1.5f;
+                    ? 0.25f
+                    : 0.45f + elev * 0.65f + Slope[i] * 2.0f;
 
-                Vector3 vNext = v + (accelPressure + accelCoriolis - v * drag) * dt;
+                Vector3 vNext = (vRotated + accelPressure * dt) / (1.0f + drag * dt);
 
-                // Project onto local sphere tangent plane and block head-on flow into tall mountain walls
+                // Project onto tangent plane and deflect around steep mountain walls
                 vNext -= Vector3.Dot(vNext, up) * up;
                 if (elev > 0.18f && Slope[i] > 0.001f)
                 {

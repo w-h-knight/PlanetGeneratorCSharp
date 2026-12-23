@@ -54,6 +54,7 @@ public class WeatherSimulationEngine
 
     private Vector3[] _unitDirs = [];
     private Vector3[] _edgeDirs = [];
+    private float[] _edgeInvDist = [];
     private float[] _nextPressure = [];
     private float[] _nextMoisture = [];
     private float[] _nextClouds = [];
@@ -81,6 +82,7 @@ public class WeatherSimulationEngine
 
         _unitDirs = new Vector3[NumFaces];
         _edgeDirs = new Vector3[NumFaces * 3];
+        _edgeInvDist = new float[NumFaces * 3];
         _nextPressure = new float[NumFaces];
         _nextMoisture = new float[NumFaces];
         _nextClouds = new float[NumFaces];
@@ -102,9 +104,12 @@ public class WeatherSimulationEngine
                 if (adj >= 0)
                 {
                     Vector3 diff = _unitDirs[adj] - _unitDirs[i];
-                    _edgeDirs[i * 3 + e] = diff.LengthSquared() > 1e-10f
-                        ? Vector3.Normalize(diff)
-                        : Vector3.Zero;
+                    float dist = diff.Length();
+                    if (dist > 1e-6f)
+                    {
+                        _edgeDirs[i * 3 + e] = diff / dist;
+                        _edgeInvDist[i * 3 + e] = 1.0f / dist;
+                    }
                 }
             }
         }
@@ -214,7 +219,7 @@ public class WeatherSimulationEngine
         int rainFaces = 0;
         int snowFaces = 0;
 
-        // Pass 1: Emergent Wind Momentum (Pressure Gradient + Coriolis Force + Terrain Drag)
+        // Pass 1: Emergent Wind Momentum (True Spatial Pressure Gradient + Exact Coriolis Rotation + Implicit Drag)
         Parallel.For(0, NumFaces, i =>
         {
             WeatherLodTier tier = FaceLodTier[i];
@@ -230,36 +235,37 @@ public class WeatherSimulationEngine
             Vector3 up = _unitDirs[i];
             float myP = AirPressureHpa[i];
 
-            // Compute local pressure gradient (∇P) across adjacent faces
+            // Compute true spatial pressure gradient (∇P = ΔP / Δx) across adjacent faces
             Vector3 gradP = Vector3.Zero;
             for (int e = 0; e < 3; e++)
             {
                 int adj = mesh.AdjacentFaces[i * 3 + e];
                 if (adj < 0 || FaceLodTier[adj] == WeatherLodTier.Lod2Dormant) continue;
 
-                float dP = AirPressureHpa[adj] - myP;
+                float dP = (AirPressureHpa[adj] - myP) * _edgeInvDist[i * 3 + e];
                 gradP += _edgeDirs[i * 3 + e] * dP;
             }
 
             // Pressure Gradient Force (-∇P) accelerates air from High -> Low pressure
-            Vector3 accelPressure = -gradP * 0.42f;
+            Vector3 accelPressure = -gradP * 0.007f;
 
-            // Coriolis deflection: f = 2 * Omega * sin(lat) -> twists inflow into CCW (North) / CW (South) cyclones
-            Vector3 v = CurrentWind[i];
+            float subStep = Math.Clamp(effectiveDt * 0.35f, 0f, 0.45f);
+
+            // Exact energy-conserving Coriolis rotation around local surface normal (zero artificial energy gain)
             float coriolisF = 1.85f * MathF.Sin(climate.LatitudeRadians[i]);
-            Vector3 accelCoriolis = -Vector3.Cross(up, v) * coriolisF;
+            Quaternion coriolisRot = Quaternion.CreateFromAxisAngle(up, -coriolisF * subStep);
+            Vector3 vRotated = Vector3.Transform(CurrentWind[i], coriolisRot);
 
-            // Gentle nudging toward seasonal planetary circulation + surface friction (smooth oceans vs rough mountains)
+            // Implicit linear drag + gentle nudging toward seasonal planetary circulation
             Vector3 seasonalRef = Vector3.Lerp(climate.WinterWind[i], climate.SummerWind[i], summerBlend);
             bool isOcean = mesh.FaceElevation[i] < 0f;
             float elev = MathF.Max(0f, mesh.FaceElevation[i]);
 
             float drag = isOcean
-                ? 0.09f // Low drag over oceans allows strong cyclonic rotation to spin up
-                : 0.24f + elev * 0.45f + climate.Slope[i] * 1.4f;
+                ? 0.14f
+                : 0.32f + elev * 0.55f + climate.Slope[i] * 1.6f;
 
-            float subStep = Math.Clamp(effectiveDt * 0.35f, 0f, 0.45f);
-            Vector3 vNext = v + (accelPressure + accelCoriolis + (seasonalRef - v) * 0.08f - v * drag) * subStep;
+            Vector3 vNext = (vRotated + (accelPressure + seasonalRef * 0.12f) * subStep) / (1.0f + (drag + 0.12f) * subStep);
 
             // Keep tangent to sphere and deflect around steep mountain barriers
             vNext -= Vector3.Dot(vNext, up) * up;
@@ -272,11 +278,7 @@ public class WeatherSimulationEngine
                     vNext -= uphill * (headOn * Math.Clamp(elev * 1.1f, 0f, 0.70f));
                 }
             }
-            // Cap max storm wind speed for numerical stability
-            float maxWind = 3.2f * MathF.Max(0.2f, constants.PrevailingWindStrength);
-            float speed = vNext.Length();
-            if (speed > maxWind)
-                vNext = (vNext / speed) * maxWind;
+
             _nextWind[i] = vNext;
         });
         Array.Copy(_nextWind, CurrentWind, NumFaces);

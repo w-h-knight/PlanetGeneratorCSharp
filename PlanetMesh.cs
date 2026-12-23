@@ -611,6 +611,7 @@ public class PlanetMesh
             float avgWet = _uniqueWetSum[uId] * invCount;
             float avgRiver = _uniqueRiverSum[uId] * invCount;
 
+            if (float.IsNaN(avgSnow) || float.IsNaN(avgWet) || float.IsNaN(avgRiver)) continue;
             if (avgSnow <= 0.005f && avgWet <= 0.005f && avgRiver <= 0.005f) continue;
 
             int cIdx = vIdx * 3;
