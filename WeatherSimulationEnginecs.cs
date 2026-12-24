@@ -383,20 +383,20 @@ public class WeatherSimulationEngine
                 float tempC = seasonalTemp + diurnalOffset;
                 _gridTempC[idx] = tempC;
                 // 2. Baroclinic Vorticity & Cyclone Evolution
-                // Meridional temperature gradient (baroclinicity) spawns mid-latitude eddies along the polar front
                 float dTdy = (_gridTempC[yN * GridWidth + x] - _gridTempC[yS * GridWidth + x]) / (2.0f * dyMeters);
-                float baroclinicSource = -hemiSign * dTdy * 1.4e-8f * MathF.Sin(2.0f * MathF.Abs(lat));
-                // Conserved Potential Vorticity tendency: d(zeta)/dt = -beta * v - f * div(V) + baroclinic - damping
+                float baroclinicSource = -hemiSign * dTdy * 3.8e-8f * MathF.Sin(2.0f * MathF.Abs(lat));
+
                 float f = 2.0f * omegaRadPerSec * sinLat;
-                float dzetaDt = -beta * v - f * divV * 0.25f + baroclinicSource - _advVorticity[idx] * 1.2e-5f;
-                float zeta = Math.Clamp(_advVorticity[idx] + dzetaDt * dtSeconds, -6.0e-5f, 6.0e-5f);
+                float dzetaDt = -beta * v - f * divV * 0.35f + baroclinicSource - _advVorticity[idx] * 8.0e-6f;
+                float zeta = Math.Clamp(_advVorticity[idx] + dzetaDt * dtSeconds, -9.0e-5f, 9.0e-5f);
                 _gridVorticity[idx] = zeta;
-                // Geostrophic pressure anomaly coupled to relative vorticity (cyclonic zeta > 0 in NH -> Low Pressure)
-                float vortPressureAnomalyHpa = -(zeta * hemiSign) * 2.6e5f;
+
+                // Geostrophic pressure anomaly coupled to relative vorticity (strong spiraling cyclones break up zonal bands)
+                float vortPressureAnomalyHpa = -(zeta * hemiSign) * 4.2e5f;
                 float zonalPressBelt = 1013.25f
-                - 5.5f * MathF.Exp(-MathF.Pow((lat - solarDeclinationRad * 0.4f) / 0.18f, 2f)) // ITCZ trough
-                + 6.5f * MathF.Exp(-MathF.Pow((MathF.Abs(lat) - 0.48f) / 0.16f, 2f))          // Subtropical High
-                - 6.0f * MathF.Exp(-MathF.Pow((MathF.Abs(lat) - 0.98f) / 0.20f, 2f));         // Subpolar Low
+                    - 3.5f * MathF.Exp(-MathF.Pow((lat - solarDeclinationRad * 0.4f) / 0.22f, 2f))
+                    + 4.0f * MathF.Exp(-MathF.Pow((MathF.Abs(lat) - 0.48f) / 0.20f, 2f))
+                    - 3.5f * MathF.Exp(-MathF.Pow((MathF.Abs(lat) - 0.98f) / 0.24f, 2f));
                 float targetP = zonalPressBelt + vortPressureAnomalyHpa;
                 float newP = float.Lerp(_advPressure[idx], targetP, Math.Clamp(dtHours * 0.18f, 0.02f, 0.65f));
                 _gridPressureHpa[idx] = Math.Clamp(newP, 978.0f, 1036.0f);
@@ -422,8 +422,8 @@ public class WeatherSimulationEngine
                 float dynamicLiftKm = Math.Clamp((-divV * AtmosphericScaleHeightM * 2400.0f) / 1000.0f, -0.75f, 1.35f);
                 float slopeGrade = constants.MaxElevationKm / MathF.Max(1f, constants.PhysicalRadiusKm);
                 float orographicLiftKm = !isOcean
-                ? Math.Clamp((u * _gridSlopeEast[idx] + v * _gridSlopeNorth[idx]) * slopeGrade * 2800.0f / 1000.0f, -0.65f, 1.60f)
-                : 0f;
+                    ? Math.Clamp((u * _gridSlopeEast[idx] + v * _gridSlopeNorth[idx]) * slopeGrade * 6500.0f / 1000.0f, -0.55f, 1.85f)
+                    : 0f;
                 float cycloneLiftKm = (1013.25f - _gridPressureHpa[idx]) * 0.036f;
                 float netLiftKm = dynamicLiftKm + orographicLiftKm + cycloneLiftKm;
                 float parcelTempC = tempC - netLiftKm * DryAdiabaticLapseCPerKm;
@@ -440,7 +440,7 @@ public class WeatherSimulationEngine
                 else if (cloudWater > 0f)
                 {
                     float subSatRatio = Math.Clamp((-excessVapor) / MathF.Max(1f, parcelSatKgM2), 0f, 1f);
-                    float evapCloud = MathF.Min(cloudWater, cloudWater * subSatRatio * Math.Clamp(0.22f * dtHours, 0f, 0.75f));
+                    float evapCloud = MathF.Min(cloudWater, cloudWater * subSatRatio * Math.Clamp(0.07f * dtHours, 0f, 0.45f));
                     cloudWater -= evapCloud;
                     incomingVapor += evapCloud;
                 }
@@ -713,6 +713,23 @@ public class WeatherSimulationEngine
         ActiveRainFaces = rainFaces;
         ActiveSnowFaces = snowFaces;
     }
+
+    /// <summary>
+    /// Packs the 512x256 weather grid into a contiguous float[] buffer (R=CloudCover, G=PrecipRate, B=WindU, A=WindV)
+    /// for direct GPU RGBA16F/RGBA32F texture upload with hardware bilinear filtering.
+    /// </summary>
+    public void FillWeatherTextureBuffer(float[] rgbaBuffer)
+    {
+        for (int i = 0; i < GridCount; i++)
+        {
+            int o = i * 4;
+            rgbaBuffer[o + 0] = _gridCloudCover[i];
+            rgbaBuffer[o + 1] = _gridPrecipRate[i];
+            rgbaBuffer[o + 2] = _gridWindU[i];
+            rgbaBuffer[o + 3] = _gridWindV[i];
+        }
+    }
+
     private static float SampleGridBilinear(float[] field, float lonRad, float latRad)
     {
         float u = ((lonRad + MathF.PI) / (2.0f * MathF.PI)) * GridWidth - 0.5f;

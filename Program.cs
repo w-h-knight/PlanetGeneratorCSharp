@@ -54,6 +54,9 @@ public static class Program
     private static float _shaderTime;
     private static float _weatherAccumTime;
 
+    private static uint _weatherTex;
+    private static float[] _weatherTexBuffer = [];
+
     public static void Main()
     {
         var options = WindowOptions.Default with
@@ -152,6 +155,33 @@ public static class Program
             _gl.BufferData(BufferTargetARB.ArrayBuffer, (nuint)(debugData.Length * sizeof(float)), ptr, BufferUsageARB.StaticDraw);
         }
 
+        if (_weatherTex == 0)
+        {
+            _weatherTex = _gl.GenTexture();
+            _gl.BindTexture(TextureTarget.Texture2D, _weatherTex);
+            _gl.TexParameter(TextureTarget.Texture2D, TextureParameterName.TextureWrapS, (int)TextureWrapMode.Repeat);
+            _gl.TexParameter(TextureTarget.Texture2D, TextureParameterName.TextureWrapT, (int)TextureWrapMode.ClampToEdge);
+            _gl.TexParameter(TextureTarget.Texture2D, TextureParameterName.TextureMinFilter, (int)TextureMinFilter.Linear);
+            _gl.TexParameter(TextureTarget.Texture2D, TextureParameterName.TextureMagFilter, (int)TextureMagFilter.Linear);
+            _weatherTexBuffer = new float[WeatherSimulationEngine.GridWidth * WeatherSimulationEngine.GridHeight * 4];
+        }
+
+        _weather.FillWeatherTextureBuffer(_weatherTexBuffer);
+        _gl.BindTexture(TextureTarget.Texture2D, _weatherTex);
+        fixed (float* texPtr = _weatherTexBuffer)
+        {
+            _gl.TexImage2D(
+                TextureTarget.Texture2D,
+                0,
+                InternalFormat.Rgba32f,
+                WeatherSimulationEngine.GridWidth,
+                WeatherSimulationEngine.GridHeight,
+                0,
+                PixelFormat.Rgba,
+                PixelType.Float,
+                texPtr);
+        }
+
         uint stride = 6 * sizeof(float);
         _gl.EnableVertexAttribArray(0);
         _gl.VertexAttribPointer(0, 3, VertexAttribPointerType.Float, false, stride, (void*)0);
@@ -246,23 +276,22 @@ public static class Program
 
                 if (_constants.RenderClouds)
                 {
-                    _planet.UpdateCloudWeatherBuffer(_weather, _cloudWeatherData, _cloudWindData);
-
-                    _gl.BindBuffer(BufferTargetARB.ArrayBuffer, _cloudWeatherVbo);
+                    _weather.FillWeatherTextureBuffer(_weatherTexBuffer);
+                    _gl.BindTexture(TextureTarget.Texture2D, _weatherTex);
                     unsafe
                     {
-                        fixed (float* ptr = _cloudWeatherData)
+                        fixed (float* texPtr = _weatherTexBuffer)
                         {
-                            _gl.BufferSubData(BufferTargetARB.ArrayBuffer, 0, (nuint)(_cloudWeatherData.Length * sizeof(float)), ptr);
-                        }
-                    }
-
-                    _gl.BindBuffer(BufferTargetARB.ArrayBuffer, _cloudWindVbo);
-                    unsafe
-                    {
-                        fixed (float* ptr = _cloudWindData)
-                        {
-                            _gl.BufferSubData(BufferTargetARB.ArrayBuffer, 0, (nuint)(_cloudWindData.Length * sizeof(float)), ptr);
+                            _gl.TexSubImage2D(
+                                TextureTarget.Texture2D,
+                                0,
+                                0,
+                                0,
+                                WeatherSimulationEngine.GridWidth,
+                                WeatherSimulationEngine.GridHeight,
+                                PixelFormat.Rgba,
+                                PixelType.Float,
+                                texPtr);
                         }
                     }
                 }
@@ -346,6 +375,9 @@ public static class Program
             _gl.BindVertexArray(_cloudVao);
             _gl.DrawArrays(PrimitiveType.Triangles, 0, (uint)(_planet.NumFaces * 3));
             _gl.DepthMask(true);
+            _gl.ActiveTexture(TextureUnit.Texture0);
+            _gl.BindTexture(TextureTarget.Texture2D, _weatherTex);
+            _gl.Uniform1(_gl.GetUniformLocation(_cloudProgram, "uWeatherTex"), 0);
         }
 
         // 3. Render ImGui Controls (replaces dat.GUI and Stats.js)
