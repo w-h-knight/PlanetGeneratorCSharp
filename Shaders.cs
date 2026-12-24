@@ -266,8 +266,8 @@ public static class Shaders
             float windSpeed = length(vWind);
             vec3 windDir = windSpeed > 0.05 ? (vWind / windSpeed) : vec3(1.0, 0.0, 0.0);
 
-            // Physical angular displacement over a 12-hour flow-map cycle
-            const float cycleHours = 12.0;
+            // Physical angular displacement over a 48-hour flow-map cycle so storm bands visibly travel
+            const float cycleHours = 48.0;
             float cyclePhase = uSimHours / cycleHours;
             float phase0 = fract(cyclePhase);
             float phase1 = fract(cyclePhase + 0.5);
@@ -278,10 +278,10 @@ public static class Shaders
             float field1 = sampleCloudField(dir, angularDisplacement * phase1, windDir, windSpeed, hemiSign);
             float cloudStructure = mix(field0, field1, blend);
 
-            // Carve fractal cumulonimbus cells & wispy cirrus gaps out of Beer-Lambert CloudCover (vWeather.x)
+            // Carve fractal cumulonimbus cells & wispy cirrus gaps out of Two-Stream CloudCover (vWeather.x)
             float simCover = clamp(vWeather.x, 0.0, 1.0);
-            float threshold = mix(0.88, 0.24, simCover);
-            float density = smoothstep(threshold - 0.14, threshold + 0.22, cloudStructure) * smoothstep(0.04, 0.28, simCover);
+            float threshold = mix(0.92, 0.28, simCover);
+            float density = smoothstep(threshold - 0.12, threshold + 0.20, cloudStructure) * smoothstep(0.12, 0.38, simCover);
             if (density <= 0.02) discard;
 
             // Bright white convective tops with subtle blue-grey shading in deep storm cores

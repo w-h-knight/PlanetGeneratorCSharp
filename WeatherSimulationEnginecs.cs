@@ -253,7 +253,7 @@ public class WeatherSimulationEngine
         int rainFaces = 0;
         int snowFaces = 0;
 
-        // Pass 1: Analytical Ekman-Geostrophic Momentum Balance (Unconditionally Stable at Any TimeScale)
+        // Pass 1: Analytical Ekman-Geostrophic Momentum Balance (Exact Inverse Operator)
         Parallel.For(0, NumFaces, i =>
         {
             WeatherLodTier tier = FaceLodTier[i];
@@ -288,27 +288,36 @@ public class WeatherSimulationEngine
             gradPressurePaM -= Vector3.Dot(gradPressurePaM, up) * up;
             Vector3 pgfAccel = -gradPressurePaM / AirDensityKgM3;
 
-            // Planetary 3-cell thermal wind background (Hadley/Ferrel/Polar)
-            Vector3 thermalWind = Vector3.Lerp(climate.WinterWind[i], climate.SummerWind[i], summerBlend) * 11.0f;
+            // Planetary 3-cell thermal wind background (Hadley/Ferrel/Polar, ~12 m/s)
+            Vector3 thermalWind = Vector3.Lerp(climate.WinterWind[i], climate.SummerWind[i], summerBlend) * 12.0f;
+            if (!float.IsFinite(thermalWind.X) || !float.IsFinite(thermalWind.Y) || !float.IsFinite(thermalWind.Z))
+                thermalWind = Vector3.Zero;
             thermalWind -= Vector3.Dot(thermalWind, up) * up;
 
             bool isOcean = mesh.FaceElevation[i] < 0f;
             float elevKm = MathF.Max(0f, mesh.FaceElevation[i]) * constants.MaxElevationKm;
 
-            // Ekman friction coefficient Cd (1/s) and Coriolis parameter f (1/s)
-            float cd = isOcean ? 2.2e-5f : 5.5e-5f + (elevKm / MathF.Max(1f, constants.MaxElevationKm)) * 4.5e-5f;
+            // Ekman friction coefficient Cd (1/s): includes equatorial convective momentum damping near f -> 0
+            float latAbs = MathF.Abs(climate.LatitudeRadians[i]);
+            float equatorialDrag = 9.5e-5f * MathF.Exp(-MathF.Pow(latAbs / 0.18f, 2f));
+            float cd = (isOcean ? 2.5e-5f : 6.0e-5f + (elevKm / MathF.Max(1f, constants.MaxElevationKm)) * 5.0e-5f) + equatorialDrag;
             float f = 2.0f * omegaRadPerSec * MathF.Sin(climate.LatitudeRadians[i]);
 
-            // Total forcing vector F = PGF + Cd * v_thermal
-            Vector3 forcing = pgfAccel + cd * thermalWind;
-
-            // Exact closed-form solution to: Cd * v + f * (up x v) = F
+            // Exact Ekman-geostrophic response to local pressure gradients + planetary background wind:
+            // v_target = v_thermal + (Cd * pgf - f * (up x pgf)) / (Cd^2 + f^2)
             float denom = (cd * cd) + (f * f);
-            Vector3 kCrossF = Vector3.Cross(up, forcing);
-            Vector3 vTarget = (cd * forcing - f * kCrossF) / MathF.Max(1e-12f, denom);
+            Vector3 kCrossPgf = Vector3.Cross(up, pgfAccel);
+            Vector3 vPerturbation = (cd * pgfAccel - f * kCrossPgf) / MathF.Max(1e-12f, denom);
+
+            // Cap synoptic storm perturbation to realistic 25 m/s
+            float pertSpeed = vPerturbation.Length();
+            if (pertSpeed > 25.0f)
+                vPerturbation *= (25.0f / pertSpeed);
+
+            Vector3 vTarget = thermalWind + vPerturbation;
 
             // Smooth inertial relaxation toward Ekman-geostrophic equilibrium
-            float relax = Math.Clamp(dtSeconds * 1.5e-4f, 0.05f, 0.85f);
+            float relax = Math.Clamp(dtSeconds * 2.0e-4f, 0.08f, 0.85f);
             Vector3 vNext = Vector3.Lerp(CurrentWind[i], vTarget, relax);
             vNext -= Vector3.Dot(vNext, up) * up;
 
@@ -327,8 +336,8 @@ public class WeatherSimulationEngine
             float speed = vNext.Length();
             if (!float.IsFinite(speed))
                 vNext = thermalWind;
-            else if (speed > 40.0f)
-                vNext *= (40.0f / speed);
+            else if (speed > 42.0f)
+                vNext *= (42.0f / speed);
 
             _nextWind[i] = vNext;
         });
@@ -424,11 +433,11 @@ public class WeatherSimulationEngine
             // 3. Magnus-Tetens Saturation Vapor Column (kg/m^2)
             float satVaporKgM2 = ComputeSaturationColumnKgM2(tempC, incomingPressure);
 
-            // 4. Bulk Aerodynamic Evaporation: E = rho_air * C_E * |v| * (q_sat - q_air)
-            // Converting column vapor (kg/m^2) to specific humidity q = M_vapor / (rho_air * H_vapor)
+            // 4. Bulk Aerodynamic Evaporation (bounded by marine boundary-layer equilibrium RH ~78%)
             float qSat = satVaporKgM2 / (AirDensityKgM3 * VaporScaleHeightM);
             float qAir = incomingVapor / (AirDensityKgM3 * VaporScaleHeightM);
-            float qDeficit = MathF.Max(0f, qSat - qAir);
+            float qEquilibrium = qSat * 0.80f; // Marine boundary layer equilibrates near ~80% RH
+            float qDeficit = MathF.Max(0f, qEquilibrium - qAir);
 
             if (isOcean)
             {
@@ -444,14 +453,13 @@ public class WeatherSimulationEngine
             }
 
             // 5. Continuity Vertical Motion: w = -H * div(V) + Orographic Lift + Clear-Sky Radiative Subsidence
-            // Clear-sky infrared cooling causes gentle background subsidence (-0.35 km lifting condensation level),
-            // preventing calm oceans from turning into 100% solid fog while allowing convergence & mountains to form clouds!
-            float dynamicLiftKm = Math.Clamp((-divV * AtmosphericScaleHeightM * 3600.0f) / 1000.0f, -1.2f, 1.8f);
+            // Lifting condensation level (LCL) for ~80% RH air requires ~0.42 km of uplift
+            float dynamicLiftKm = Math.Clamp((-divV * AtmosphericScaleHeightM * 3600.0f) / 1000.0f, -1.2f, 2.0f);
             float slopeGrade = (climate.Slope[i] * constants.MaxElevationKm) / MathF.Max(1f, constants.PhysicalRadiusKm);
             float orographicLiftKm = !isOcean
-                ? Math.Clamp((Vector3.Dot(wind, -climate.SlopeAspect[i]) * slopeGrade * 3600.0f) / 1000.0f, -0.8f, 1.8f)
+                ? Math.Clamp((Vector3.Dot(wind, -climate.SlopeAspect[i]) * slopeGrade * 3600.0f) / 1000.0f, -0.8f, 2.0f)
                 : 0f;
-            const float radiativeSubsidenceKm = -0.38f;
+            const float radiativeSubsidenceKm = -0.28f;
 
             float netLiftKm = dynamicLiftKm + orographicLiftKm + radiativeSubsidenceKm;
             float parcelTempC = tempC - netLiftKm * DryAdiabaticLapseCPerKm;
@@ -517,21 +525,26 @@ public class WeatherSimulationEngine
                 SnowpackDepth[i] -= melt;
                 SurfaceWetness[i] = MathF.Min(1.0f, SurfaceWetness[i] + melt * 4.0f);
             }
-            // 9. Hydrostatic Mass Continuity Pressure Tendency: dP/dt = -P * div(V) + Thermal Balance
-            float thermalEquilibriumHpa = 1013.25f - (tempC - 14.0f) * 0.25f;
-            float dP_massHpa = Math.Clamp(-incomingPressure * divV * effectiveDtSec * 0.15f, -3.5f, 3.5f);
-            float dP_latentHpa = -MathF.Min(3.0f, condensedKgM2 * 1.2f);
-            float dP_thermalHpa = (thermalEquilibriumHpa - incomingPressure) * Math.Clamp(0.08f * effectiveDtHours, 0f, 0.30f);
+            // 9. Traveling Baroclinic Pressure Tendency (Advected pressure + weak thermal steering)
+            // Low thermal relaxation (0.015/hr) allows cyclones & highs to travel thousands of km across oceans & continents!
+            float thermalEquilibriumHpa = 1013.25f - (tempC - 14.0f) * 0.22f;
+            float dP_massHpa = Math.Clamp(-incomingPressure * divV * effectiveDtSec * 0.22f, -4.0f, 4.0f);
+            float dP_latentHpa = -MathF.Min(3.5f, condensedKgM2 * 1.6f);
+            float dP_thermalHpa = (thermalEquilibriumHpa - incomingPressure) * Math.Clamp(0.015f * effectiveDtHours, 0f, 0.12f);
+
             float newP = incomingPressure + dP_massHpa + dP_latentHpa + dP_thermalHpa;
+
             if (!float.IsFinite(newP)) newP = 1013.25f;
             if (!float.IsFinite(incomingVapor)) incomingVapor = 10.0f;
             if (!float.IsFinite(cloudWater)) cloudWater = 0.0f;
+
             _nextPressure[i] = Math.Clamp(newP, 975.0f, 1040.0f);
             _nextMoisture[i] = Math.Clamp(incomingVapor, 0.2f, 85.0f);
             _nextCloudWater[i] = Math.Clamp(cloudWater, 0.0f, 4.0f);
-            // 10. Beer-Lambert Cloud Optical Thickness: tau = (3 * LWP) / (2 * rho_w * r_eff), Albedo = 1 - exp(-tau * 0.06)
+
+            // 10. Two-Stream Cloud Albedo: A = tau / (tau + 13) [Bohren & Clothiaux radiative transfer]
             float opticalDepth = (1.5f * _nextCloudWater[i]) / (WaterDensityKgM3 * CloudDropletRadiusM);
-            CloudCover[i] = Math.Clamp(1.0f - MathF.Exp(-opticalDepth * 0.06f), 0.0f, 1.0f);
+            CloudCover[i] = Math.Clamp(opticalDepth / (opticalDepth + 22.0f), 0.0f, 1.0f);
         });
         Array.Copy(_nextPressure, AirPressureHpa, NumFaces);
         Array.Copy(_nextMoisture, AirMoistureKgM2, NumFaces);

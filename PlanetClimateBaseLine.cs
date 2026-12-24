@@ -318,10 +318,25 @@ public class PlanetClimateBaseline
             (wind, nextWind) = (nextWind, wind);
         }
 
-        // Normalize wind speeds so PrevailingWindStrength scales cleanly around ~1.0
+        // Sanitize any non-finite vectors and normalize wind speeds around PrevailingWindStrength
         float avgSpeed = 0f;
-        for (int i = 0; i < NumFaces; i++) avgSpeed += wind[i].Length();
-        avgSpeed = MathF.Max(1e-4f, avgSpeed / NumFaces);
+        int validCount = 0;
+        for (int i = 0; i < NumFaces; i++)
+        {
+            float len = wind[i].Length();
+            if (float.IsFinite(len))
+            {
+                avgSpeed += len;
+                validCount++;
+            }
+            else
+            {
+                wind[i] = Vector3.Zero;
+            }
+        }
+        avgSpeed = (validCount > 0 && float.IsFinite(avgSpeed))
+            ? MathF.Max(1e-4f, avgSpeed / validCount)
+            : 1.0f;
 
         float normFactor = constants.PrevailingWindStrength / avgSpeed;
         for (int i = 0; i < NumFaces; i++)
