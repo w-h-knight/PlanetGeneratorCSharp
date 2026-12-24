@@ -340,8 +340,9 @@ public static class Program
             SetVector3(_cloudProgram, "uDirLightColor", _constants.SunLightColor * _constants.SunLightIntensity);
             SetVector3(_cloudProgram, "uAmbientLightColor", _constants.AmbientLightColor);
             _gl.Uniform1(_gl.GetUniformLocation(_cloudProgram, "uCloudOpacity"), _constants.CloudOpacity);
-            _gl.Uniform1(_gl.GetUniformLocation(_cloudProgram, "uTime"), _shaderTime);
-
+            float angularWindScale = 3600.0f / (MathF.Max(100f, _constants.PhysicalRadiusKm) * 1000.0f);
+            _gl.Uniform1(_gl.GetUniformLocation(_cloudProgram, "uSimHours"), (float)_weather.TotalSimulatedHours);
+            _gl.Uniform1(_gl.GetUniformLocation(_cloudProgram, "uAngularWindScale"), angularWindScale);
             _gl.BindVertexArray(_cloudVao);
             _gl.DrawArrays(PrimitiveType.Triangles, 0, (uint)(_planet.NumFaces * 3));
             _gl.DepthMask(true);
@@ -762,7 +763,7 @@ public static class Program
                 ImGui.Text($"Day: {_weather.DayOfYear:F1} | Hour: {_weather.TimeOfDayHours:F1}h | Tick: {_weather.LastTickMs:F2} ms");
                 ImGui.Text($"LOD0: {_weather.Lod0Count:N0} | LOD1: {_weather.Lod1Count:N0} | LOD2: {_weather.Lod2Count:N0}");
                 ImGui.Text($"Rain Cells: {_weather.ActiveRainFaces:N0} | Snow Cells: {_weather.ActiveSnowFaces:N0}");
-                ImGui.Text($"Pressure: {_weather.MinPressureHpa:F0} - {_weather.MaxPressureHpa:F0} hPa");
+                ImGui.Text($"Pressure: {_weather.MinPressureHpa:F0} - {_weather.MaxPressureHpa:F0} hPa | Max Wind: {_weather.MaxWindSpeedMps:F1} m/s");
 
                 bool runWeather = _constants.RunWeatherSimulation;
                 if (ImGui.Checkbox("Run Weather Sim", ref runWeather))

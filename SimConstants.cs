@@ -128,4 +128,10 @@ public class SimConstants
     public float CloudOpacity { get; set; } = 0.85f;
     public bool RenderDynamicSnowAndWater { get; set; } = true;
 
+    // --- Physical Planetary SI Constants ---
+    public float PhysicalRadiusKm { get; set; } = 6371.0f;      // 1 render unit (63.70) = 100 km
+    public float MaxElevationKm { get; set; } = 8.85f;          // Elevation 1.0 = 8.85 km (Everest scale)
+    public float RotationPeriodHours { get; set; } = 24.0f;     // Sets exact Coriolis angular rate Omega
+    public float SolarConstantWm2 { get; set; } = 1361.0f;      // Top-of-atmosphere solar irradiance (W/m^2)
+
 }

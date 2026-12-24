@@ -12,11 +12,23 @@ public enum WeatherLodTier : byte
 }
 
 /// <summary>
-/// Dynamic runtime weather engine driven by emergent Pressure Gradient Force,
-/// Coriolis deflection, thermal heating, and latent heat release from condensation.
+/// Dynamic runtime weather engine using physical SI units (m/s, Pa, K, kg/m^2, mm/hr).
+/// Driven by Pressure Gradient Force, Coriolis rotation, conserved water mass, and 9.8 C/km adiabatic cooling.
 /// </summary>
 public class WeatherSimulationEngine
 {
+    // Fundamental Physical Constants (SI Units)
+    private const float AirDensityKgM3 = 1.225f;
+    private const float WaterDensityKgM3 = 1000.0f;
+    private const float DryAdiabaticLapseCPerKm = 9.8f;
+    private const float AtmosphericScaleHeightM = 8000.0f;
+    private const float VaporScaleHeightM = 2400.0f;
+    private const float BulkTransferCoeffOcean = 1.2e-3f;      // Standard meteorological C_E
+    private const float CloudDropletRadiusM = 1.0e-5f;         // 10 micrometers effective radius
+    private const float KesslerAutoconversionRatePerSec = 2.5e-4f; // Kessler (1969) coalescence timescale (~1 hr)
+    private const float KesslerThresholdKgM2 = 0.45f;          // Critical liquid water path (~0.45 kg/m^2)
+
+
     public int NumFaces { get; private set; }
 
     // --- Simulation Clock ---
@@ -31,18 +43,20 @@ public class WeatherSimulationEngine
     public WeatherLodTier[] FaceLodTier { get; private set; } = [];
     private WeatherLodTier[] _prevLodTier = [];
 
-    // --- Dynamic Per-Face Weather State ---
+    // --- Dynamic Per-Face Weather State (SI Units) ---
     public float[] TemperatureC { get; private set; } = [];
-    public float[] AirPressureHpa { get; private set; } = []; // Emergent synoptic pressure (~980..1040 hPa)
-    public float[] AirMoisture { get; private set; } = [];
-    public float[] CloudCover { get; private set; } = [];
-    public float[] PrecipitationRate { get; private set; } = [];
+    public float[] AirPressureHpa { get; private set; } = [];      // hPa (1 hPa = 100 Pa)
+    public float[] AirMoistureKgM2 { get; private set; } = [];     // Precipitable water vapor column (kg/m^2)
+    public float[] CloudWaterKgM2 { get; private set; } = [];      // Condensed liquid/ice cloud water (kg/m^2)
+    public float[] CloudCover { get; private set; } = [];          // Normalized visual optical thickness [0..1]
+    public float[] PrecipitationRate { get; private set; } = [];   // Normalized intensity [0..1] (1.0 = >= 10 mm/hr)
+    public float[] PrecipitationMmHr { get; private set; } = [];   // Physical rainfall/snowfall rate (mm/hr)
     public bool[] IsSnowing { get; private set; } = [];
-    public float[] SnowpackDepth { get; private set; } = [];
-    public float[] SurfaceWetness { get; private set; } = [];
-    public Vector3[] CurrentWind { get; private set; } = [];
+    public float[] SnowpackDepth { get; private set; } = [];       // Snow water equivalent (meters)
+    public float[] SurfaceWetness { get; private set; } = [];      // Soil moisture saturation [0..1]
+    public Vector3[] CurrentWind { get; private set; } = [];       // True tangent wind velocity in m/s
 
-    // --- Telemetry for UI & Tuning ---
+    // --- Telemetry ---
     public int Lod0Count { get; private set; }
     public int Lod1Count { get; private set; }
     public int Lod2Count { get; private set; }
@@ -50,14 +64,15 @@ public class WeatherSimulationEngine
     public int ActiveSnowFaces { get; private set; }
     public float MinPressureHpa { get; private set; } = 1013f;
     public float MaxPressureHpa { get; private set; } = 1013f;
+    public float MaxWindSpeedMps { get; private set; }
     public double LastTickMs { get; private set; }
 
     private Vector3[] _unitDirs = [];
     private Vector3[] _edgeDirs = [];
-    private float[] _edgeInvDist = [];
+    private float[] _edgeArcRadians = [];
     private float[] _nextPressure = [];
     private float[] _nextMoisture = [];
-    private float[] _nextClouds = [];
+    private float[] _nextCloudWater = [];
     private Vector3[] _nextWind = [];
     private int _tickCounter;
 
@@ -72,9 +87,11 @@ public class WeatherSimulationEngine
 
         TemperatureC = new float[NumFaces];
         AirPressureHpa = new float[NumFaces];
-        AirMoisture = new float[NumFaces];
+        AirMoistureKgM2 = new float[NumFaces];
+        CloudWaterKgM2 = new float[NumFaces];
         CloudCover = new float[NumFaces];
         PrecipitationRate = new float[NumFaces];
+        PrecipitationMmHr = new float[NumFaces];
         IsSnowing = new bool[NumFaces];
         SnowpackDepth = new float[NumFaces];
         SurfaceWetness = new float[NumFaces];
@@ -82,10 +99,10 @@ public class WeatherSimulationEngine
 
         _unitDirs = new Vector3[NumFaces];
         _edgeDirs = new Vector3[NumFaces * 3];
-        _edgeInvDist = new float[NumFaces * 3];
+        _edgeArcRadians = new float[NumFaces * 3];
         _nextPressure = new float[NumFaces];
         _nextMoisture = new float[NumFaces];
-        _nextClouds = new float[NumFaces];
+        _nextCloudWater = new float[NumFaces];
         _nextWind = new Vector3[NumFaces];
 
         for (int i = 0; i < NumFaces; i++)
@@ -104,11 +121,11 @@ public class WeatherSimulationEngine
                 if (adj >= 0)
                 {
                     Vector3 diff = _unitDirs[adj] - _unitDirs[i];
-                    float dist = diff.Length();
-                    if (dist > 1e-6f)
+                    float chord = diff.Length();
+                    if (chord > 1e-6f)
                     {
-                        _edgeDirs[i * 3 + e] = diff / dist;
-                        _edgeInvDist[i * 3 + e] = 1.0f / dist;
+                        _edgeDirs[i * 3 + e] = diff / chord;
+                        _edgeArcRadians[i * 3 + e] = 2.0f * MathF.Asin(Math.Clamp(chord * 0.5f, 0f, 1f));
                     }
                 }
             }
@@ -122,7 +139,8 @@ public class WeatherSimulationEngine
         }
 
         UpdateLodRings(FocusDirection, mesh, climate, constants);
-        // Warm up atmosphere for 24 simulated hours so mature cloud bands & pressure lows exist on frame 1
+
+        // 24-hour physical warmup so synoptic pressure systems & clouds are mature on frame 1
         bool prevRun = constants.RunWeatherSimulation;
         float prevScale = constants.WeatherTimeScale;
         constants.RunWeatherSimulation = true;
@@ -215,286 +233,339 @@ public class WeatherSimulationEngine
         float dtHours = Math.Clamp(deltaTimeSeconds * constants.WeatherTimeScale, 0f, 6.0f);
         if (dtHours <= 1e-5f) return;
 
+        float dtSeconds = dtHours * 3600.0f;
         TotalSimulatedHours += dtHours;
         _tickCounter++;
 
         UpdateSunDirection(constants);
 
+        float planetRadiusMeters = MathF.Max(100_000f, constants.PhysicalRadiusKm * 1000.0f);
+        float omegaRadPerSec = (2.0f * MathF.PI) / (MathF.Max(1f, constants.RotationPeriodHours) * 3600.0f);
         float yearFrac = YearFraction;
         float summerBlend = 0.5f + 0.5f * MathF.Cos((yearFrac - 0.5f) * 2f * MathF.PI);
 
         Array.Copy(AirPressureHpa, _nextPressure, NumFaces);
-        Array.Copy(AirMoisture, _nextMoisture, NumFaces);
-        Array.Copy(CloudCover, _nextClouds, NumFaces);
+        Array.Copy(AirMoistureKgM2, _nextMoisture, NumFaces);
+        Array.Copy(CloudWaterKgM2, _nextCloudWater, NumFaces);
         Array.Copy(CurrentWind, _nextWind, NumFaces);
 
         int lod1Slice = _tickCounter % 4;
         int rainFaces = 0;
         int snowFaces = 0;
 
-        // Pass 1: Emergent Wind Momentum (True Spatial Pressure Gradient + Exact Coriolis Rotation + Implicit Drag)
+        // Pass 1: Analytical Ekman-Geostrophic Momentum Balance (Unconditionally Stable at Any TimeScale)
         Parallel.For(0, NumFaces, i =>
         {
             WeatherLodTier tier = FaceLodTier[i];
             if (tier == WeatherLodTier.Lod2Dormant) return;
 
-            float effectiveDt = dtHours;
-            if (tier == WeatherLodTier.Lod1Regional)
-            {
-                if ((i & 3) != lod1Slice) return;
-                effectiveDt = dtHours * 4.0f;
-            }
+            if (tier == WeatherLodTier.Lod1Regional && (i & 3) != lod1Slice)
+                return;
 
             Vector3 up = _unitDirs[i];
-            float myP = AirPressureHpa[i];
+            float myPressurePa = AirPressureHpa[i] * 100.0f;
 
-            // Compute true spatial pressure gradient (∇P = ΔP / Δx) across adjacent faces
-            Vector3 gradP = Vector3.Zero;
+            // Spatial pressure gradient (Pa/m)
+            Vector3 gradPressurePaM = Vector3.Zero;
+            int validNeighbors = 0;
             for (int e = 0; e < 3; e++)
             {
                 int adj = mesh.AdjacentFaces[i * 3 + e];
                 if (adj < 0 || FaceLodTier[adj] == WeatherLodTier.Lod2Dormant) continue;
 
-                float dP = (AirPressureHpa[adj] - myP) * _edgeInvDist[i * 3 + e];
-                gradP += _edgeDirs[i * 3 + e] * dP;
+                float distMeters = _edgeArcRadians[i * 3 + e] * planetRadiusMeters;
+                if (distMeters > 1.0f)
+                {
+                    float dP_dX = ((AirPressureHpa[adj] * 100.0f) - myPressurePa) / distMeters;
+                    gradPressurePaM += _edgeDirs[i * 3 + e] * dP_dX;
+                    validNeighbors++;
+                }
             }
+            if (validNeighbors > 0)
+                gradPressurePaM *= (2.0f / validNeighbors);
 
-            // Pressure Gradient Force (-∇P) accelerates air from High -> Low pressure
-            Vector3 accelPressure = -gradP * 0.028f;
+            // Project pressure gradient onto local tangent plane
+            gradPressurePaM -= Vector3.Dot(gradPressurePaM, up) * up;
+            Vector3 pgfAccel = -gradPressurePaM / AirDensityKgM3;
 
-            float subStep = Math.Clamp(effectiveDt * 0.35f, 0f, 0.45f);
+            // Planetary 3-cell thermal wind background (Hadley/Ferrel/Polar)
+            Vector3 thermalWind = Vector3.Lerp(climate.WinterWind[i], climate.SummerWind[i], summerBlend) * 11.0f;
+            thermalWind -= Vector3.Dot(thermalWind, up) * up;
 
-            // Exact energy-conserving Coriolis rotation around local surface normal (zero artificial energy gain)
-            float coriolisF = 1.85f * MathF.Sin(climate.LatitudeRadians[i]);
-            Quaternion coriolisRot = Quaternion.CreateFromAxisAngle(up, -coriolisF * subStep);
-            Vector3 vRotated = Vector3.Transform(CurrentWind[i], coriolisRot);
-
-            // Implicit linear drag + gentle nudging toward seasonal planetary circulation
-            Vector3 seasonalRef = Vector3.Lerp(climate.WinterWind[i], climate.SummerWind[i], summerBlend);
             bool isOcean = mesh.FaceElevation[i] < 0f;
-            float elev = MathF.Max(0f, mesh.FaceElevation[i]);
+            float elevKm = MathF.Max(0f, mesh.FaceElevation[i]) * constants.MaxElevationKm;
 
-            float drag = isOcean
-                ? 0.14f
-                : 0.32f + elev * 0.55f + climate.Slope[i] * 1.6f;
+            // Ekman friction coefficient Cd (1/s) and Coriolis parameter f (1/s)
+            float cd = isOcean ? 2.2e-5f : 5.5e-5f + (elevKm / MathF.Max(1f, constants.MaxElevationKm)) * 4.5e-5f;
+            float f = 2.0f * omegaRadPerSec * MathF.Sin(climate.LatitudeRadians[i]);
 
-            Vector3 vNext = (vRotated + (accelPressure + seasonalRef * 0.45f) * subStep) / (1.0f + (drag + 0.45f) * subStep);
+            // Total forcing vector F = PGF + Cd * v_thermal
+            Vector3 forcing = pgfAccel + cd * thermalWind;
 
-            // Keep tangent to sphere and deflect around steep mountain barriers
+            // Exact closed-form solution to: Cd * v + f * (up x v) = F
+            float denom = (cd * cd) + (f * f);
+            Vector3 kCrossF = Vector3.Cross(up, forcing);
+            Vector3 vTarget = (cd * forcing - f * kCrossF) / MathF.Max(1e-12f, denom);
+
+            // Smooth inertial relaxation toward Ekman-geostrophic equilibrium
+            float relax = Math.Clamp(dtSeconds * 1.5e-4f, 0.05f, 0.85f);
+            Vector3 vNext = Vector3.Lerp(CurrentWind[i], vTarget, relax);
             vNext -= Vector3.Dot(vNext, up) * up;
-            if (!isOcean && elev > 0.18f && climate.Slope[i] > 0.001f)
+
+            // Mountain barrier deflection
+            if (!isOcean && elevKm > 1.0f && climate.Slope[i] > 0.001f)
             {
                 Vector3 uphill = -climate.SlopeAspect[i];
                 float headOn = Vector3.Dot(vNext, uphill);
                 if (headOn > 0f)
                 {
-                    vNext -= uphill * (headOn * Math.Clamp(elev * 1.1f, 0f, 0.70f));
+                    float block = Math.Clamp(elevKm / MathF.Max(1f, constants.MaxElevationKm), 0f, 0.75f);
+                    vNext -= uphill * (headOn * block);
                 }
             }
-            if (!float.IsFinite(vNext.X) || !float.IsFinite(vNext.Y) || !float.IsFinite(vNext.Z))
-                vNext = Vector3.Zero;
+
+            float speed = vNext.Length();
+            if (!float.IsFinite(speed))
+                vNext = thermalWind;
+            else if (speed > 40.0f)
+                vNext *= (40.0f / speed);
 
             _nextWind[i] = vNext;
         });
+
         Array.Copy(_nextWind, CurrentWind, NumFaces);
-        // Pass 2: Advection, Temperature, Cloud Condensation, Latent Heat & Pressure Tendency
+
+        // Pass 2: First-Principles Continuity, Bulk Evaporation, Adiabatic Saturation & Beer-Lambert Optics
         Parallel.For(0, NumFaces, i =>
         {
             WeatherLodTier tier = FaceLodTier[i];
             if (tier == WeatherLodTier.Lod2Dormant) return;
-            float effectiveDt = dtHours;
+
+            float effectiveDtHours = dtHours;
+            float effectiveDtSec = dtSeconds;
             if (tier == WeatherLodTier.Lod1Regional)
             {
                 if ((i & 3) != lod1Slice) return;
-                effectiveDt = dtHours * 4.0f;
+                effectiveDtHours = dtHours * 4.0f;
+                effectiveDtSec = dtSeconds * 4.0f;
             }
-            Vector3 wind = CurrentWind[i];
-            float wMag = wind.Length();
-            // 1. Multi-neighbor upwind advection of Moisture, Clouds, Pressure, and Mass Divergence
-            float incomingMoisture = AirMoisture[i];
-            float incomingClouds = CloudCover[i];
-            float incomingPressure = AirPressureHpa[i];
-            float netConvergence = 0f;
 
-            if (wMag > 1e-4f)
+            Vector3 wind = CurrentWind[i];
+            float windSpeedMps = wind.Length();
+
+            // 1. Upwind Courant Advection & Horizontal Wind Divergence (div V)
+            float incomingVapor = AirMoistureKgM2[i];
+            float incomingCloudWater = CloudWaterKgM2[i];
+            float incomingPressure = AirPressureHpa[i];
+            float divV = 0f; // 1/s (positive = divergence/subsidence, negative = convergence/uplift)
+
+            if (windSpeedMps > 0.05f)
             {
-                Vector3 upwindDir = -wind / wMag;
+                Vector3 upwindDir = -wind / windSpeedMps;
                 float totalWeight = 0f;
-                float weightedMoist = 0f;
+                float weightedVapor = 0f;
                 float weightedCloud = 0f;
                 float weightedPress = 0f;
+                float weightedEdgeMeters = 0f;
+                int edgeCount = 0;
 
                 for (int e = 0; e < 3; e++)
                 {
                     int adj = mesh.AdjacentFaces[i * 3 + e];
                     if (adj < 0 || FaceLodTier[adj] == WeatherLodTier.Lod2Dormant) continue;
 
+                    float edgeMeters = _edgeArcRadians[i * 3 + e] * planetRadiusMeters;
                     Vector3 edgeDir = _edgeDirs[i * 3 + e];
-                    netConvergence += Vector3.Dot(CurrentWind[adj] - wind, -edgeDir);
+
+                    if (edgeMeters > 1.0f)
+                    {
+                        divV += Vector3.Dot(CurrentWind[adj] - wind, edgeDir) / edgeMeters;
+                        edgeCount++;
+                    }
 
                     float align = Vector3.Dot(edgeDir, upwindDir);
-                    if (align > 0.05f)
+                    if (align > 0.10f)
                     {
                         float w = align * align;
-                        weightedMoist += AirMoisture[adj] * w;
-                        weightedCloud += CloudCover[adj] * w;
+                        weightedVapor += AirMoistureKgM2[adj] * w;
+                        weightedCloud += CloudWaterKgM2[adj] * w;
                         weightedPress += AirPressureHpa[adj] * w;
+                        weightedEdgeMeters += edgeMeters * w;
                         totalWeight += w;
                     }
                 }
 
+                if (edgeCount > 0)
+                    divV *= (2.0f / edgeCount);
+
                 if (totalWeight > 1e-4f)
                 {
-                    float transport = Math.Clamp(wMag * 1.15f * effectiveDt, 0f, 0.92f);
-                    incomingMoisture = float.Lerp(AirMoisture[i], weightedMoist / totalWeight, transport);
-                    incomingClouds = float.Lerp(CloudCover[i], weightedCloud / totalWeight, transport * 0.95f);
-                    // Advect synoptic pressure systems downwind so storm fronts physically travel across continents!
-                    incomingPressure = float.Lerp(AirPressureHpa[i], weightedPress / totalWeight, transport * 0.65f);
+                    float avgCellSizeM = weightedEdgeMeters / totalWeight;
+                    float travelMeters = windSpeedMps * effectiveDtSec;
+                    float courant = Math.Clamp(travelMeters / MathF.Max(1000f, avgCellSizeM), 0f, 0.85f);
+
+                    incomingVapor = float.Lerp(AirMoistureKgM2[i], weightedVapor / totalWeight, courant);
+                    incomingCloudWater = float.Lerp(CloudWaterKgM2[i], weightedCloud / totalWeight, courant);
+                    incomingPressure = float.Lerp(AirPressureHpa[i], weightedPress / totalWeight, courant * 0.75f);
                 }
             }
-            // 2. Seasonal + Diurnal Temperature
+
+            // 2. Seasonal + Diurnal Temperature (C)
             float seasonalTemp = climate.EvaluateSeasonalTempC(i, yearFrac);
             float sunDot = Vector3.Dot(_unitDirs[i], CurrentSunDirection);
             bool isOcean = mesh.FaceElevation[i] < 0f;
-            float clearSkyFactor = 1.0f - (incomingClouds * 0.65f);
+
+            float clearSkyFactor = 1.0f - (CloudCover[i] * 0.65f);
             float surfaceDamping = isOcean ? 0.22f : 1.0f;
             float diurnalOffset = sunDot * (constants.DiurnalTempSwingC * 0.5f) * clearSkyFactor * surfaceDamping;
             float tempC = seasonalTemp + diurnalOffset;
             TemperatureC[i] = tempC;
 
-            // 3. Evaporation over oceans & wet ground
-            float pHpa = incomingPressure;
+            // 3. Magnus-Tetens Saturation Vapor Column (kg/m^2)
+            float satVaporKgM2 = ComputeSaturationColumnKgM2(tempC, incomingPressure);
 
-            // Magnus-Tetens saturation capacity
-            float satVapor = 0.24f * MathF.Exp((17.67f * tempC) / (tempC + 243.5f)) * (1013.25f / pHpa);
-            satVapor = Math.Clamp(satVapor, 0.04f, 1.80f);
+            // 4. Bulk Aerodynamic Evaporation: E = rho_air * C_E * |v| * (q_sat - q_air)
+            // Converting column vapor (kg/m^2) to specific humidity q = M_vapor / (rho_air * H_vapor)
+            float qSat = satVaporKgM2 / (AirDensityKgM3 * VaporScaleHeightM);
+            float qAir = incomingVapor / (AirDensityKgM3 * VaporScaleHeightM);
+            float qDeficit = MathF.Max(0f, qSat - qAir);
 
             if (isOcean)
             {
-                // Ocean boundary layer charges up to ~95% relative humidity in warm/windy seas
-                float deficit = MathF.Max(0f, satVapor * 0.95f - incomingMoisture);
-                float windFactor = 0.70f + 0.30f * MathF.Min(2.0f, wMag);
-                incomingMoisture += deficit * constants.EvaporationRate * 1.35f * windFactor * effectiveDt;
+                float evapRateKgM2Sec = AirDensityKgM3 * BulkTransferCoeffOcean * MathF.Max(1.5f, windSpeedMps) * qDeficit;
+                incomingVapor += evapRateKgM2Sec * effectiveDtSec;
             }
-            else
+            else if (SurfaceWetness[i] > 0.01f)
             {
-                // Evapotranspiration from forests & wet soil keeps passing storms fueled inland
-                float groundEvap = (0.06f + SurfaceWetness[i] * 0.10f) * Math.Clamp((tempC + 5f) / 35f, 0f, 1f) * effectiveDt;
-                incomingMoisture += groundEvap;
-                SurfaceWetness[i] = MathF.Max(0f, SurfaceWetness[i] - groundEvap * 0.7f);
+                float evapRateKgM2Sec = AirDensityKgM3 * (BulkTransferCoeffOcean * 0.65f * SurfaceWetness[i]) * MathF.Max(1.0f, windSpeedMps) * qDeficit;
+                float evapKgM2 = evapRateKgM2Sec * effectiveDtSec;
+                incomingVapor += evapKgM2;
+                SurfaceWetness[i] = MathF.Max(0f, SurfaceWetness[i] - evapKgM2 * 0.02f);
             }
 
-            // 4. Adiabatic Lifting & Cooling (Convective thermals + Orographic slope lift + Low-pressure ascent)
-            float uphillLift = !isOcean
-                ? MathF.Max(0f, Vector3.Dot(wind, -climate.SlopeAspect[i]) * climate.Slope[i] * constants.OrographicLiftStrength * 26f)
+            // 5. Continuity Vertical Motion: w = -H * div(V) + Orographic Lift + Clear-Sky Radiative Subsidence
+            // Clear-sky infrared cooling causes gentle background subsidence (-0.35 km lifting condensation level),
+            // preventing calm oceans from turning into 100% solid fog while allowing convergence & mountains to form clouds!
+            float dynamicLiftKm = Math.Clamp((-divV * AtmosphericScaleHeightM * 3600.0f) / 1000.0f, -1.2f, 1.8f);
+            float slopeGrade = (climate.Slope[i] * constants.MaxElevationKm) / MathF.Max(1f, constants.PhysicalRadiusKm);
+            float orographicLiftKm = !isOcean
+                ? Math.Clamp((Vector3.Dot(wind, -climate.SlopeAspect[i]) * slopeGrade * 3600.0f) / 1000.0f, -0.8f, 1.8f)
                 : 0f;
-            float leewardDescent = !isOcean
-                ? MathF.Min(0f, Vector3.Dot(wind, -climate.SlopeAspect[i]) * climate.Slope[i] * constants.RainShadowStrength * 16f)
-                : 0f;
+            const float radiativeSubsidenceKm = -0.38f;
 
-            // Warm thermals lift & cool adiabatically (~2.8°C baseline + strong cooling in low-pressure troughs)
-            float convectiveLift = MathF.Max(0f, (tempC + 5f) * 0.085f);
-            float synopticVerticalMotion = (1013.0f - pHpa) * 0.65f;
+            float netLiftKm = dynamicLiftKm + orographicLiftKm + radiativeSubsidenceKm;
+            float parcelTempC = tempC - netLiftKm * DryAdiabaticLapseCPerKm;
+            float parcelSatKgM2 = ComputeSaturationColumnKgM2(parcelTempC, incomingPressure);
 
-            float parcelTempC = tempC - (convectiveLift + uphillLift + leewardDescent + synopticVerticalMotion);
-            float parcelSat = 0.24f * MathF.Exp((17.67f * parcelTempC) / (parcelTempC + 243.5f)) * (1013.25f / pHpa);
-            parcelSat = Math.Clamp(parcelSat, 0.03f, 1.80f);
-
-            float supersaturation = incomingMoisture - parcelSat;
-            float updatedClouds = incomingClouds;
-            float latentCondensation = 0f;
-
-            if (supersaturation > 0f)
+            // 6. Saturation Adjustment (Condensation above parcelSat, Sub-cloud Evaporation below)
+            float excessVapor = incomingVapor - parcelSatKgM2;
+            float cloudWater = incomingCloudWater;
+            float condensedKgM2 = 0f;
+            if (excessVapor > 0f)
             {
-                float condensed = supersaturation * Math.Clamp(0.55f * effectiveDt, 0f, 0.85f);
-                incomingMoisture -= condensed;
-                updatedClouds = MathF.Min(1.0f, updatedClouds + condensed * 2.4f);
-                latentCondensation = condensed;
+                // Excess supersaturated vapor condenses directly into cloud droplets
+                condensedKgM2 = excessVapor * 0.85f;
+                incomingVapor -= condensedKgM2;
+                cloudWater += condensedKgM2;
             }
-            else
+            else if (cloudWater > 0f)
             {
-                // Gradual cloud evaporation in dry/sinking air so storm bands travel far inland
-                float evapClouds = Math.Min(updatedClouds, (-supersaturation) * Math.Clamp(0.16f * effectiveDt, 0f, 0.45f));
-                updatedClouds -= evapClouds;
-                incomingMoisture += evapClouds * 0.65f;
+                // Cloud droplets evaporate proportionally to relative humidity deficit
+                float subSatRatio = Math.Clamp((-excessVapor) / MathF.Max(1f, parcelSatKgM2), 0f, 1f);
+                float evapCloud = MathF.Min(cloudWater, cloudWater * subSatRatio * Math.Clamp(0.25f * effectiveDtHours, 0f, 0.75f));
+                cloudWater -= evapCloud;
+                incomingVapor += evapCloud;
             }
-
-            // 5. Droplet Coalescence (Autoconversion ~ CloudWater^2) -> Natural Rain & Snow
-            float iceBoost = parcelTempC < 0f ? 1.35f : 1.0f;
-            float precipIntensity = Math.Clamp((updatedClouds * updatedClouds) * 1.15f * iceBoost - 0.14f, 0f, 1f);
-
-            if (precipIntensity > 0.01f)
+            // 7. Kessler (1969) Droplet Autoconversion to Precipitation
+            float precipMmHr = 0f;
+            if (cloudWater > KesslerThresholdKgM2)
             {
-                PrecipitationRate[i] = precipIntensity;
-                updatedClouds = MathF.Max(0f, updatedClouds - precipIntensity * 0.16f * effectiveDt);
-
+                float excessCloud = cloudWater - KesslerThresholdKgM2;
+                float iceBoost = parcelTempC < 0f ? 1.5f : 1.0f; // Bergeron-Findeisen ice-crystal precipitation boost
+                float falloutFraction = 1.0f - MathF.Exp(-KesslerAutoconversionRatePerSec * iceBoost * effectiveDtSec);
+                float falloutKgM2 = excessCloud * falloutFraction;
+                cloudWater -= falloutKgM2;
+                precipMmHr = falloutKgM2 / MathF.Max(0.01f, effectiveDtHours);
+            }
+            PrecipitationMmHr[i] = precipMmHr;
+            PrecipitationRate[i] = Math.Clamp(precipMmHr / 6.0f, 0f, 1f);
+            if (precipMmHr > 0.15f)
+            {
                 if (tempC <= 0.0f)
                 {
                     IsSnowing[i] = true;
                     Interlocked.Increment(ref snowFaces);
                     if (!isOcean)
-                        SnowpackDepth[i] = MathF.Min(2.0f, SnowpackDepth[i] + precipIntensity * constants.SnowAccumulationRate * effectiveDt);
+                        SnowpackDepth[i] = MathF.Min(3.0f, SnowpackDepth[i] + (precipMmHr * 0.001f) * effectiveDtHours * 10f);
                 }
                 else
                 {
                     IsSnowing[i] = false;
                     Interlocked.Increment(ref rainFaces);
                     if (!isOcean)
-                        SurfaceWetness[i] = MathF.Min(1.0f, SurfaceWetness[i] + precipIntensity * 0.16f * effectiveDt);
+                        SurfaceWetness[i] = MathF.Min(1.0f, SurfaceWetness[i] + (precipMmHr * 0.02f) * effectiveDtHours);
                 }
             }
             else
             {
-                PrecipitationRate[i] = 0f;
                 IsSnowing[i] = false;
             }
-
-            // 6. Snowpack Melting Above Freezing
+            // 8. Snowpack Melting Above Freezing
             if (!isOcean && SnowpackDepth[i] > 0f && tempC > 0.5f)
             {
-                float melt = MathF.Min(SnowpackDepth[i], (tempC * 0.05f) * constants.SnowMeltRate * effectiveDt);
+                float melt = MathF.Min(SnowpackDepth[i], (tempC * 0.002f) * effectiveDtHours);
                 SnowpackDepth[i] -= melt;
-                SurfaceWetness[i] = MathF.Min(1.0f, SurfaceWetness[i] + melt * 0.8f);
+                SurfaceWetness[i] = MathF.Min(1.0f, SurfaceWetness[i] + melt * 4.0f);
             }
-
-            // 7. Emergent Surface Pressure Tendency (Advected Pressure + Thermal Heating + Latent Heat Cyclone Engine)
-            float equilibriumP = 1013.0f - (tempC - 14.0f) * 0.35f;
-            float latentHeatDrop = MathF.Min(6.0f, latentCondensation * 14.0f + PrecipitationRate[i] * 1.2f * effectiveDt);
-            // Gentle mass damping prevents runaway extremes while allowing Coriolis cyclones to spin up
-            float massAdjustment = netConvergence * 0.35f * effectiveDt;
-
-            float newP = incomingPressure
-                + (equilibriumP - incomingPressure) * Math.Clamp(0.18f * effectiveDt, 0f, 0.55f)
-                - latentHeatDrop
-                + massAdjustment;
-            if (!float.IsFinite(newP)) newP = 1013.0f;
-            if (!float.IsFinite(incomingMoisture)) incomingMoisture = 0.5f;
-            if (!float.IsFinite(updatedClouds)) updatedClouds = 0.0f;
-            _nextPressure[i] = Math.Clamp(newP, 955.0f, 1050.0f);
-            _nextMoisture[i] = Math.Clamp(incomingMoisture, 0.02f, 1.25f);
-            _nextClouds[i] = Math.Clamp(updatedClouds, 0.0f, 1.0f);
+            // 9. Hydrostatic Mass Continuity Pressure Tendency: dP/dt = -P * div(V) + Thermal Balance
+            float thermalEquilibriumHpa = 1013.25f - (tempC - 14.0f) * 0.25f;
+            float dP_massHpa = Math.Clamp(-incomingPressure * divV * effectiveDtSec * 0.15f, -3.5f, 3.5f);
+            float dP_latentHpa = -MathF.Min(3.0f, condensedKgM2 * 1.2f);
+            float dP_thermalHpa = (thermalEquilibriumHpa - incomingPressure) * Math.Clamp(0.08f * effectiveDtHours, 0f, 0.30f);
+            float newP = incomingPressure + dP_massHpa + dP_latentHpa + dP_thermalHpa;
+            if (!float.IsFinite(newP)) newP = 1013.25f;
+            if (!float.IsFinite(incomingVapor)) incomingVapor = 10.0f;
+            if (!float.IsFinite(cloudWater)) cloudWater = 0.0f;
+            _nextPressure[i] = Math.Clamp(newP, 975.0f, 1040.0f);
+            _nextMoisture[i] = Math.Clamp(incomingVapor, 0.2f, 85.0f);
+            _nextCloudWater[i] = Math.Clamp(cloudWater, 0.0f, 4.0f);
+            // 10. Beer-Lambert Cloud Optical Thickness: tau = (3 * LWP) / (2 * rho_w * r_eff), Albedo = 1 - exp(-tau * 0.06)
+            float opticalDepth = (1.5f * _nextCloudWater[i]) / (WaterDensityKgM3 * CloudDropletRadiusM);
+            CloudCover[i] = Math.Clamp(1.0f - MathF.Exp(-opticalDepth * 0.06f), 0.0f, 1.0f);
         });
         Array.Copy(_nextPressure, AirPressureHpa, NumFaces);
-        Array.Copy(_nextMoisture, AirMoisture, NumFaces);
-        Array.Copy(_nextClouds, CloudCover, NumFaces);
-        // Track global min/max pressure for telemetry
-        float minP = float.PositiveInfinity, maxP = float.NegativeInfinity;
+        Array.Copy(_nextMoisture, AirMoistureKgM2, NumFaces);
+        Array.Copy(_nextCloudWater, CloudWaterKgM2, NumFaces);
+        float minP = float.PositiveInfinity, maxP = float.NegativeInfinity, maxW = 0f;
         for (int i = 0; i < NumFaces; i++)
         {
             if (FaceLodTier[i] == WeatherLodTier.Lod2Dormant) continue;
             float p = AirPressureHpa[i];
             if (p < minP) minP = p;
             if (p > maxP) maxP = p;
+            float w = CurrentWind[i].Length();
+            if (w > maxW) maxW = w;
         }
         if (minP <= maxP)
         {
             MinPressureHpa = minP;
             MaxPressureHpa = maxP;
         }
+        MaxWindSpeedMps = maxW;
         ActiveRainFaces = rainFaces;
         ActiveSnowFaces = snowFaces;
         sw.Stop();
         LastTickMs = sw.Elapsed.TotalMilliseconds;
+    }
+    private static float ComputeSaturationColumnKgM2(float tempC, float pressureHpa)
+    {
+        // Magnus-Tetens saturation vapor pressure (hPa)
+        float esHpa = 6.112f * MathF.Exp((17.67f * tempC) / (tempC + 243.5f));
+        // Saturation vapor density at surface (kg/m^3) integrated over vapor scale height (2400 m)
+        float tempK = MathF.Max(180f, tempC + 273.15f);
+        float rhoVaporSat = (0.622f * (esHpa * 100.0f)) / (287.05f * tempK);
+        float pressureFactor = 1013.25f / MathF.Max(500f, pressureHpa);
+        return Math.Clamp(rhoVaporSat * VaporScaleHeightM * pressureFactor, 0.5f, 90.0f);
     }
     private void ResetFaceToBaseline(int i, PlanetMesh mesh, PlanetClimateBaseline climate, SimConstants constants)
     {
@@ -503,15 +574,19 @@ public class WeatherSimulationEngine
         float sunDot = Vector3.Dot(_unitDirs[i], CurrentSunDirection);
         bool isOcean = mesh.FaceElevation[i] < 0f;
         TemperatureC[i] = seasonalTemp + sunDot * (constants.DiurnalTempSwingC * 0.5f) * (isOcean ? 0.22f : 1.0f);
-        AirPressureHpa[i] = 1013.0f - (TemperatureC[i] - 12.0f) * 0.35f;
-        AirMoisture[i] = isOcean ? 0.72f : Math.Clamp(climate.AnnualPrecipitation[i] * 0.75f, 0.12f, 0.90f);
-        CloudCover[i] = Math.Clamp((AirMoisture[i] - 0.50f) * 1.2f, 0f, 0.80f);
-        PrecipitationRate[i] = CloudCover[i] > 0.35f ? 0.35f : 0f;
+        AirPressureHpa[i] = 1013.25f - (TemperatureC[i] - 14.0f) * 0.35f;
+        float sat = ComputeSaturationColumnKgM2(TemperatureC[i], AirPressureHpa[i]);
+        float initRh = isOcean ? 0.78f : Math.Clamp(climate.AnnualPrecipitation[i] * 0.75f, 0.25f, 0.85f);
+        AirMoistureKgM2[i] = sat * initRh;
+        CloudWaterKgM2[i] = initRh > 0.72f ? (initRh - 0.72f) * 1.4f : 0f;
+        CloudCover[i] = Math.Clamp(CloudWaterKgM2[i] / 0.45f, 0f, 1f);
+        PrecipitationMmHr[i] = CloudWaterKgM2[i] > 0.22f ? 1.5f : 0f;
+        PrecipitationRate[i] = Math.Clamp(PrecipitationMmHr[i] / 6.0f, 0f, 1f);
         IsSnowing[i] = PrecipitationRate[i] > 0f && TemperatureC[i] <= 0f;
-        SnowpackDepth[i] = (!isOcean && seasonalTemp < -2f) ? Math.Clamp((-seasonalTemp) * 0.06f, 0f, 1.2f) : 0f;
+        SnowpackDepth[i] = (!isOcean && seasonalTemp < -2f) ? Math.Clamp((-seasonalTemp) * 0.04f, 0f, 1.0f) : 0f;
         SurfaceWetness[i] = isOcean ? 1.0f : Math.Clamp(climate.AnnualPrecipitation[i] * 0.5f, 0f, 0.8f);
         float summerBlend = 0.5f + 0.5f * MathF.Cos((yearFrac - 0.5f) * 2f * MathF.PI);
-        CurrentWind[i] = Vector3.Lerp(climate.WinterWind[i], climate.SummerWind[i], summerBlend);
+        CurrentWind[i] = Vector3.Lerp(climate.WinterWind[i], climate.SummerWind[i], summerBlend) * 12.0f;
     }
     private void UpdateSunDirection(SimConstants constants)
     {

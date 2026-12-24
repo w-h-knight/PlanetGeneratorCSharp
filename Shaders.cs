@@ -167,7 +167,8 @@ public static class Shaders
         uniform vec3 uDirLightColor;
         uniform vec3 uAmbientLightColor;
         uniform float uCloudOpacity;
-        uniform float uTime;
+        uniform float uSimHours;
+        uniform float uAngularWindScale;
 
         out vec4 FragColor;
 
@@ -213,7 +214,6 @@ public static class Shaders
             vec3 dy = vec3(0.0, e, 0.0);
             vec3 dz = vec3(0.0, 0.0, e);
 
-            // Three decorrelated scalar potentials
             vec3 o1 = vec3(17.3, 41.9, 11.2);
             vec3 o2 = vec3(53.1, 19.7, 83.4);
             vec3 o3 = vec3(29.8, 71.3, 37.6);
@@ -234,20 +234,28 @@ public static class Shaders
             return vec3(x, y, z) / (2.0 * e);
         }
 
-        // Evaluates curl-warped cloud filaments at a given flow-advected coordinate
-        float sampleCloudField(vec3 dir, vec3 flowShift, float hemiSign)
+        // Evaluates wind-sheared, curl-warped satellite cloud filaments
+        float sampleCloudField(vec3 dir, vec3 flowShift, vec3 windDir, float windSpeed, float hemiSign)
         {
-            vec3 basePos = dir * 4.2 - flowShift;
+            vec3 basePos = dir * 3.6 - flowShift;
 
             // Curl vortex distortion twists cloud bands into swirling cyclonic arms
-            vec3 curl = curlNoise3D(basePos * 0.85);
-            // Project curl onto sphere tangent plane and bias rotation by hemisphere Coriolis sign
+            vec3 curl = curlNoise3D(basePos * 0.95);
             curl -= dot(curl, dir) * dir;
-            vec3 swirledPos = basePos + curl * (0.55 * (0.4 + 0.6 * abs(hemiSign)));
 
-            float macroBand = fbm(swirledPos);
-            float fineWisps = fbm(swirledPos * 2.6 + curl * 0.35);
-            return macroBand * 0.68 + fineWisps * 0.32;
+            // Stronger cyclonic spiral twist in mid-latitudes (30-65 deg)
+            float midLatBelt = smoothstep(0.15, 0.55, abs(dir.y)) * (1.0 - smoothstep(0.75, 0.95, abs(dir.y)));
+            vec3 swirledPos = basePos + curl * (0.45 + 0.65 * midLatBelt) * sign(hemiSign + 0.001);
+
+            // Anisotropic stretch along the local wind vector creates sweeping frontal bands & cirrus streaks
+            float windStretch = clamp(windSpeed * 0.04, 0.0, 0.55);
+            vec3 stretchedPos = swirledPos - windDir * dot(swirledPos, windDir) * windStretch;
+
+            float macroFronts = fbm(stretchedPos * 0.85);
+            float midCells = fbm(stretchedPos * 2.1 + curl * 0.4);
+            float fineStreaks = fbm(stretchedPos * 5.2 - windDir * 1.4);
+
+            return macroFronts * 0.55 + midCells * 0.30 + fineStreaks * 0.15;
         }
 
         void main()
@@ -255,30 +263,31 @@ public static class Shaders
             vec3 dir = normalize(vWorldPos);
             float hemiSign = clamp(dir.y * 2.5, -1.0, 1.0);
 
-            // Dual-phase flow mapping: two half-cycle offset layers cross-fade smoothly
-            // so clouds stream continuously along vWind with zero coordinate stretching
-            float cycleSpeed = uTime * 0.035;
-            float phase0 = fract(cycleSpeed);
-            float phase1 = fract(cycleSpeed + 0.5);
-            float blend = abs(2.0 * phase0 - 1.0); // 0 at phase0=0.5, 1 at phase0=0 or 1
+            float windSpeed = length(vWind);
+            vec3 windDir = windSpeed > 0.05 ? (vWind / windSpeed) : vec3(1.0, 0.0, 0.0);
 
-            vec3 windVec = vWind * 0.65;
-            float field0 = sampleCloudField(dir, windVec * phase0, hemiSign);
-            float field1 = sampleCloudField(dir, windVec * phase1, hemiSign);
+            // Physical angular displacement over a 12-hour flow-map cycle
+            const float cycleHours = 12.0;
+            float cyclePhase = uSimHours / cycleHours;
+            float phase0 = fract(cyclePhase);
+            float phase1 = fract(cyclePhase + 0.5);
+            float blend = abs(2.0 * phase0 - 1.0);
+
+            vec3 angularDisplacement = vWind * uAngularWindScale * cycleHours * 3.6;
+            float field0 = sampleCloudField(dir, angularDisplacement * phase0, windDir, windSpeed, hemiSign);
+            float field1 = sampleCloudField(dir, angularDisplacement * phase1, windDir, windSpeed, hemiSign);
             float cloudStructure = mix(field0, field1, blend);
 
-            // Combine CPU weather moisture/storm signal with global curl-swirled cloud bands
-            // so clear skies open up between swirling cyclone arms and continents get realistic cover
-            float weatherBoost = clamp(vWeather.x * 0.55 + vWeather.y * 0.45, 0.0, 1.0);
-            float combined = cloudStructure * (0.72 + 0.48 * weatherBoost);
-
-            float density = smoothstep(0.54, 0.84, combined);
+            // Carve fractal cumulonimbus cells & wispy cirrus gaps out of Beer-Lambert CloudCover (vWeather.x)
+            float simCover = clamp(vWeather.x, 0.0, 1.0);
+            float threshold = mix(0.88, 0.24, simCover);
+            float density = smoothstep(threshold - 0.14, threshold + 0.22, cloudStructure) * smoothstep(0.04, 0.28, simCover);
             if (density <= 0.02) discard;
 
-            // Storm cores darken slightly where precipitation is active
-            vec3 brightCloud = vec3(0.97, 0.98, 1.0);
-            vec3 stormCloud  = vec3(0.58, 0.62, 0.69);
-            float stormFactor = clamp(vWeather.y * 1.1 + smoothstep(0.72, 0.88, combined) * 0.45, 0.0, 1.0);
+            // Bright white convective tops with subtle blue-grey shading in deep storm cores
+            vec3 brightCloud = vec3(0.98, 0.99, 1.0);
+            vec3 stormCloud  = vec3(0.62, 0.66, 0.73);
+            float stormFactor = clamp(vWeather.y * 0.95 + smoothstep(0.68, 0.88, cloudStructure) * 0.35 * simCover, 0.0, 1.0);
             vec3 baseCol = mix(brightCloud, stormCloud, stormFactor);
 
             // Soft wrap lighting for smooth day/night terminator transition
