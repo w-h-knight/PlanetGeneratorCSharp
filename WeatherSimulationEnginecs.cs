@@ -494,8 +494,12 @@ public class WeatherSimulationEngine
         // PASS 4: Project 512x256 Grid Smoothly Back Onto Icosphere Faces & Telemetry
         // -------------------------------------------------------------------------
         // Smooth out single-cell checkerboard noise in cloud cover & vorticity
+        // Smooth out single-cell checkerboard noise & equatorial wind shear
         float[] smoothedCloud = new float[GridCount];
         float[] smoothedVort = new float[GridCount];
+        float[] smoothedU = new float[GridCount];
+        float[] smoothedV = new float[GridCount];
+
         for (int y = 0; y < GridHeight; y++)
         {
             int yN = Math.Min(GridHeight - 1, y + 1);
@@ -510,16 +514,24 @@ public class WeatherSimulationEngine
                               _gridCloudCover[yN * GridWidth + x] + _gridCloudCover[yS * GridWidth + x]) * 0.25f;
                 float vAvg = (_gridVorticity[y * GridWidth + xE] + _gridVorticity[y * GridWidth + xW] +
                               _gridVorticity[yN * GridWidth + x] + _gridVorticity[yS * GridWidth + x]) * 0.25f;
+                float uWindAvg = (_gridWindU[y * GridWidth + xE] + _gridWindU[y * GridWidth + xW] +
+                                  _gridWindU[yN * GridWidth + x] + _gridWindU[yS * GridWidth + x]) * 0.25f;
+                float vWindAvg = (_gridWindV[y * GridWidth + xE] + _gridWindV[y * GridWidth + xW] +
+                                  _gridWindV[yN * GridWidth + x] + _gridWindV[yS * GridWidth + x]) * 0.25f;
 
                 smoothedCloud[idx] = float.Lerp(_gridCloudCover[idx], cAvg, 0.50f);
                 smoothedVort[idx] = float.Lerp(_gridVorticity[idx], vAvg, 0.25f);
+                smoothedU[idx] = float.Lerp(_gridWindU[idx], uWindAvg, 0.50f);
+                smoothedV[idx] = float.Lerp(_gridWindV[idx], vWindAvg, 0.50f);
             }
         }
+
         Array.Copy(smoothedCloud, _gridCloudCover, GridCount);
         Array.Copy(smoothedVort, _gridVorticity, GridCount);
+        Array.Copy(smoothedU, _gridWindU, GridCount);
+        Array.Copy(smoothedV, _gridWindV, GridCount);
 
-        ProjectGridToFaces(mesh); sw.Stop();
-        LastTickMs = sw.Elapsed.TotalMilliseconds;
+        ProjectGridToFaces(mesh); LastTickMs = sw.Elapsed.TotalMilliseconds;
     }
     private void BuildSphericalGridGeometry()
     {
@@ -546,7 +558,7 @@ public class WeatherSimulationEngine
                 _gridUnitDir[idx] = dir;
                 Vector3 east = new(-MathF.Sin(lon), 0f, MathF.Cos(lon));
                 _gridEast[idx] = east;
-                _gridNorth[idx] = Vector3.Cross(dir, east);
+                _gridNorth[idx] = Vector3.Cross(east, dir); // was Cross(dir, east)
             }
         }
     }

@@ -285,18 +285,28 @@ public static class Shaders
             float lon = atan(dir.z, dir.x);
             vec2 uv = vec2((lon + PI) / (2.0 * PI), (lat + 0.5 * PI) / PI);
 
+            //vec4 wx = texture(uWeatherTex, uv);
+            //float simCover = clamp(wx.r, 0.0, 1.0);
             vec4 wx = texture(uWeatherTex, uv);
-            float simCover = clamp(wx.r, 0.0, 1.0);
+            float simCover = 0.55; // bypass uWeatherTex for 1 run
+
             float precipRate = clamp(wx.g, 0.0, 1.0);
             float windU = wx.b;
             float windV = wx.a;
+            //float windU = 0.0; 
+            //float windV = 0.0;
 
             // Convert grid (windU, windV) into 3D world tangent vector
             vec3 east = normalize(vec3(-sin(lon), 0.0, cos(lon)) + vec3(1e-6, 0.0, 0.0));
-            vec3 north = cross(dir, east);
-            vec3 wind3D = east * windU + north * windV;
+            vec3 north = cross(east, dir);
+
+            // Smoothly damp meridional wind shear right at the equator so opposite flows don't rip the noise
+            float eqSmooth = smoothstep(0.0, 0.18, abs(dir.y));
+            vec3 wind3D = east * windU + north * (windV * eqSmooth);
             float windSpeed = length(wind3D);
-            vec3 windDir = windSpeed > 0.05 ? (wind3D / windSpeed) : east;
+
+            // Smooth blend toward 'east' instead of a hard ternary jump at 0.05
+            vec3 windDir = normalize(mix(east, wind3D / max(windSpeed, 0.001), smoothstep(0.05, 0.5, windSpeed)));
 
             // Wrap cycleHours cleanly with mod() so uSimHours never overflows precision after hundreds of hours
             const float cycleHours = 36.0;
@@ -306,7 +316,7 @@ public static class Shaders
             float phase1 = fract(cyclePhase + 0.5);
             float blend = abs(2.0 * phase0 - 1.0);
 
-            vec3 angularDisplacement = wind3D * uAngularWindScale * cycleHours * 3.2;
+            vec3 angularDisplacement = wind3D * uAngularWindScale * cycleHours * 1.2; // gentler than 3.2            
             float field0 = sampleCloudField(dir, angularDisplacement * phase0, windDir, windSpeed, hemiSign);
             float field1 = sampleCloudField(dir, angularDisplacement * phase1, windDir, windSpeed, hemiSign);
             float cloudStructure = mix(field0, field1, blend);
