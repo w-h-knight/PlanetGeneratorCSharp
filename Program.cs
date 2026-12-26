@@ -155,6 +155,16 @@ public static class Program
             _gl.BufferData(BufferTargetARB.ArrayBuffer, (nuint)(debugData.Length * sizeof(float)), ptr, BufferUsageARB.StaticDraw);
         }
 
+        uint stride = 6 * sizeof(float);
+        _gl.EnableVertexAttribArray(0);
+        _gl.VertexAttribPointer(0, 3, VertexAttribPointerType.Float, false, stride, (void*)0);
+        _gl.EnableVertexAttribArray(1);
+        _gl.VertexAttribPointer(1, 3, VertexAttribPointerType.Float, false, stride, (void*)(3 * sizeof(float)));
+
+        _gl.BindVertexArray(0);
+        _weather.Initialize(_planet, _climate, _constants);
+        _planet.CacheBaseColorsAndKeys();
+
         if (_weatherTex == 0)
         {
             _weatherTex = _gl.GenTexture();
@@ -181,16 +191,6 @@ public static class Program
                 PixelType.Float,
                 texPtr);
         }
-
-        uint stride = 6 * sizeof(float);
-        _gl.EnableVertexAttribArray(0);
-        _gl.VertexAttribPointer(0, 3, VertexAttribPointerType.Float, false, stride, (void*)0);
-        _gl.EnableVertexAttribArray(1);
-        _gl.VertexAttribPointer(1, 3, VertexAttribPointerType.Float, false, stride, (void*)(3 * sizeof(float)));
-
-        _gl.BindVertexArray(0);
-        _weather.Initialize(_planet, _climate, _constants);
-        _planet.CacheBaseColorsAndKeys();
 
         var (cloudPos, cloudNorm) = _planet.BuildCloudShell(_constants);
         _cloudWeatherData = new float[_planet.NumFaces * 6];
@@ -358,10 +358,27 @@ public static class Program
         _gl.PolygonMode(TriangleFace.FrontAndBack, PolygonMode.Fill);
 
         //draw clouds if enabled and not in wireframe mode
+        // Inside OnRender(), planet pass uniforms:
+        SetVector3(_planetProgram, "uCameraPos", _camera.Position);
+        _gl.ActiveTexture(TextureUnit.Texture0);
+        _gl.BindTexture(TextureTarget.Texture2D, _weatherTex);
+        _gl.Uniform1(_gl.GetUniformLocation(_planetProgram, "uWeatherTex"), 0);
+
+        _gl.BindVertexArray(_planetVao);
+        _gl.DrawArrays(PrimitiveType.Triangles, 0, (uint)(_planet.NumFaces * 3));
+
+        _gl.PolygonMode(TriangleFace.FrontAndBack, PolygonMode.Fill);
+
+        // Cloud pass (bind uWeatherTex BEFORE DrawArrays):
         if (_constants.RenderClouds && !_constants.Wireframe)
         {
-            _gl.DepthMask(false); // Prevent transparent clouds from occluding each other incorrectly
+            _gl.DepthMask(false);
             _gl.UseProgram(_cloudProgram);
+
+            _gl.ActiveTexture(TextureUnit.Texture0);
+            _gl.BindTexture(TextureTarget.Texture2D, _weatherTex);
+            _gl.Uniform1(_gl.GetUniformLocation(_cloudProgram, "uWeatherTex"), 0);
+
             SetMatrix4(_cloudProgram, "uModel", model);
             SetMatrix4(_cloudProgram, "uView", view);
             SetMatrix4(_cloudProgram, "uProjection", projection);
@@ -375,11 +392,7 @@ public static class Program
             _gl.BindVertexArray(_cloudVao);
             _gl.DrawArrays(PrimitiveType.Triangles, 0, (uint)(_planet.NumFaces * 3));
             _gl.DepthMask(true);
-            _gl.ActiveTexture(TextureUnit.Texture0);
-            _gl.BindTexture(TextureTarget.Texture2D, _weatherTex);
-            _gl.Uniform1(_gl.GetUniformLocation(_cloudProgram, "uWeatherTex"), 0);
         }
-
         // 3. Render ImGui Controls (replaces dat.GUI and Stats.js)
         DrawControlsUI();
         _imgui.Render();

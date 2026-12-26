@@ -33,6 +33,8 @@ public static class Shaders
         in vec3 vColor;
         in vec3 vWorldPos;
 
+        uniform sampler2D uWeatherTex;
+        uniform vec3 uCameraPos;
         uniform vec3 uAmbientLightColor;
         uniform vec3 uDirLightColor;
         uniform vec3 uDirLightDirection;
@@ -41,6 +43,8 @@ public static class Shaders
         uniform float uOpacity;
 
         out vec4 FragColor;
+
+        const float PI = 3.14159265359;
 
         float hash31(vec3 p)
         {
@@ -81,21 +85,37 @@ public static class Shaders
             vec3 n = normalize(vNormal);
             vec3 lDir = normalize(uDirLightDirection);
             vec3 dir = normalize(vWorldPos);
+            vec3 viewDir = normalize(uCameraPos - vWorldPos);
 
-            // High-frequency procedural surface grain eliminates close-up triangle faceting
+            // Surface grain to break up triangle faceting
             float grain = fbmDetail(dir * 95.0) - 0.5;
             vec3 baseCol = clamp(vColor * (1.0 + grain * 0.16), 0.0, 1.0);
 
-            // Subtle specular glint on water surfaces (where blue channel dominates)
+            // Soft cloud shadow projected slightly along sun direction
+            vec3 shadowDir = normalize(dir + lDir * 0.025);
+            float sLat = asin(clamp(shadowDir.y, -1.0, 1.0));
+            float sLon = atan(shadowDir.z, shadowDir.x);
+            vec2 sUv = vec2((sLon + PI) / (2.0 * PI), (sLat + 0.5 * PI) / PI);
+            float cloudCover = texture(uWeatherTex, sUv).r;
+            float cloudShadow = 1.0 - smoothstep(0.15, 0.85, cloudCover) * 0.45;
+
+            // Ocean specular sun glint
             float isWater = smoothstep(0.05, 0.20, vColor.b - max(vColor.r, vColor.g));
-            vec3 viewDir = normalize(-vWorldPos);
             vec3 halfVec = normalize(lDir + viewDir);
-            float spec = pow(max(dot(n, halfVec), 0.0), 32.0) * isWater * 0.25;
+            float spec = pow(max(dot(n, halfVec), 0.0), 42.0) * isWater * 0.35 * cloudShadow;
 
             float diff = max(dot(n, lDir), 0.0);
-            vec3 lighting = uAmbientLightColor + uDirLightColor * diff + uEmissive * uEmissiveScale;
-            vec3 finalColor = baseCol * lighting + uDirLightColor * spec;
+            vec3 lighting = uAmbientLightColor + (uDirLightColor * diff * cloudShadow) + (uEmissive * uEmissiveScale);
+            vec3 litColor = baseCol * lighting + uDirLightColor * spec;
 
+            // Rayleigh-style blue atmospheric rim glow on the sunlit side
+            float fresnel = pow(1.0 - max(dot(n, viewDir), 0.0), 3.2);
+            float sunSide = smoothstep(-0.25, 0.45, dot(dir, lDir));
+            vec3 atmoColor = vec3(0.28, 0.56, 1.0) * fresnel * sunSide * 0.90;
+            litColor += atmoColor;
+
+            // Linear to sRGB gamma correction
+            vec3 finalColor = pow(clamp(litColor, 0.0, 1.0), vec3(1.0 / 2.2));
             FragColor = vec4(finalColor, uOpacity);
         }
         """.TrimStart();
@@ -195,12 +215,11 @@ public static class Shaders
                     mix(hash31(i + vec3(0,1,1)), hash31(i + vec3(1,1,1)), f.x), f.y),
                 f.z);
         }
-
         float fbm(vec3 p)
         {
             float v = 0.0;
             float a = 0.5;
-            for (int i = 0; i < 5; i++)
+            for (int i = 0; i < 4; i++) // 4 octaves instead of 5
             {
                 v += a * noise3D(p);
                 p = p * 2.07 + vec3(0.13);
@@ -209,9 +228,10 @@ public static class Shaders
             return v;
         }
 
+        // Fast 1-octave curl noise (~10x faster than 5-octave fbm curl!)
         vec3 curlNoise3D(vec3 p)
         {
-            const float e = 0.08;
+            const float e = 0.12;
             vec3 dx = vec3(e, 0.0, 0.0);
             vec3 dy = vec3(0.0, e, 0.0);
             vec3 dz = vec3(0.0, 0.0, e);
@@ -220,14 +240,14 @@ public static class Shaders
             vec3 o2 = vec3(53.1, 19.7, 83.4);
             vec3 o3 = vec3(29.8, 71.3, 37.6);
 
-            float p1_y1 = fbm(p + dy + o1), p1_y0 = fbm(p - dy + o1);
-            float p1_z1 = fbm(p + dz + o1), p1_z0 = fbm(p - dz + o1);
+            float p1_y1 = noise3D(p + dy + o1), p1_y0 = noise3D(p - dy + o1);
+            float p1_z1 = noise3D(p + dz + o1), p1_z0 = noise3D(p - dz + o1);
 
-            float p2_x1 = fbm(p + dx + o2), p2_x0 = fbm(p - dx + o2);
-            float p2_z1 = fbm(p + dz + o2), p2_z0 = fbm(p - dz + o2);
+            float p2_x1 = noise3D(p + dx + o2), p2_x0 = noise3D(p - dx + o2);
+            float p2_z1 = noise3D(p + dz + o2), p2_z0 = noise3D(p - dz + o2);
 
-            float p3_x1 = fbm(p + dx + o3), p3_x0 = fbm(p - dx + o3);
-            float p3_y1 = fbm(p + dy + o3), p3_y0 = fbm(p - dy + o3);
+            float p3_x1 = noise3D(p + dx + o3), p3_x0 = noise3D(p - dx + o3);
+            float p3_y1 = noise3D(p + dy + o3), p3_y0 = noise3D(p - dy + o3);
 
             float x = (p3_y1 - p3_y0) - (p2_z1 - p2_z0);
             float y = (p1_z1 - p1_z0) - (p3_x1 - p3_x0);
@@ -240,20 +260,19 @@ public static class Shaders
         {
             vec3 basePos = dir * 3.8 - flowShift;
 
-            vec3 curl = curlNoise3D(basePos * 0.9);
+            vec3 curl = curlNoise3D(basePos * 0.85);
             curl -= dot(curl, dir) * dir;
 
             float midLatBelt = smoothstep(0.15, 0.55, abs(dir.y)) * (1.0 - smoothstep(0.75, 0.95, abs(dir.y)));
-            vec3 swirledPos = basePos + curl * (0.40 + 0.60 * midLatBelt) * sign(hemiSign + 0.001);
+            vec3 swirledPos = basePos + curl * (0.35 + 0.45 * midLatBelt);
 
             float windStretch = clamp(windSpeed * 0.035, 0.0, 0.50);
             vec3 stretchedPos = swirledPos - windDir * dot(swirledPos, windDir) * windStretch;
 
-            float macroFronts = fbm(stretchedPos * 0.90);
-            float midCells = fbm(stretchedPos * 2.3 + curl * 0.35);
-            float fineWisps = fbm(stretchedPos * 6.0 - windDir * 1.5);
+            float macroFronts = fbm(stretchedPos * 0.95);
+            float fineWisps = fbm(stretchedPos * 2.8 - windDir * 1.2);
 
-            return macroFronts * 0.52 + midCells * 0.32 + fineWisps * 0.16;
+            return macroFronts * 0.65 + fineWisps * 0.35;
         }
 
         void main()
@@ -292,22 +311,30 @@ public static class Shaders
             float field1 = sampleCloudField(dir, angularDisplacement * phase1, windDir, windSpeed, hemiSign);
             float cloudStructure = mix(field0, field1, blend);
 
-            // Carve natural cumulonimbus clusters, frontal arcs & wispy cirrus out of smooth simCover
-            float threshold = mix(0.86, 0.25, simCover);
-            float density = smoothstep(threshold - 0.13, threshold + 0.21, cloudStructure) * smoothstep(0.08, 0.34, simCover);
-            if (density <= 0.02) discard;
+            // Carve softer cumulonimbus clusters, frontal arcs & wispy cirrus out of smooth simCover
+            // Boost coverage response so clouds form swirling bands instead of fading out
+            float boostedCover = clamp(simCover * 1.45, 0.0, 1.0);
+            float threshold = mix(0.68, 0.18, boostedCover);
+            float rawDensity = smoothstep(threshold - 0.14, threshold + 0.24, cloudStructure);
+            float density = rawDensity * smoothstep(0.04, 0.30, boostedCover);
+
+            float alphaWeight = mix(0.65, 1.0, smoothstep(0.15, 0.75, precipRate + boostedCover * 0.5));
+            density *= alphaWeight;
+
+            if (density <= 0.015) discard;
 
             vec3 brightCloud = vec3(0.98, 0.99, 1.0);
-            vec3 stormCloud  = vec3(0.60, 0.64, 0.72);
-            float stormFactor = clamp(precipRate * 0.95 + smoothstep(0.66, 0.86, cloudStructure) * 0.35 * simCover, 0.0, 1.0);
+            vec3 stormCloud  = vec3(0.55, 0.60, 0.70);
+            float stormFactor = clamp(precipRate * 0.85 + smoothstep(0.62, 0.82, cloudStructure) * 0.30 * boostedCover, 0.0, 1.0);
             vec3 baseCol = mix(brightCloud, stormCloud, stormFactor);
 
             float nDotL = dot(normalize(vNormal), normalize(uDirLightDirection));
-            float wrapDiffuse = clamp((nDotL + 0.35) / 1.35, 0.0, 1.0);
-            vec3 litColor = baseCol * (uAmbientLightColor * 1.15 + uDirLightColor * wrapDiffuse);
+            float wrapDiffuse = clamp((nDotL + 0.20) / 1.20, 0.0, 1.0);
+            vec3 litLinear = baseCol * (uAmbientLightColor + uDirLightColor * wrapDiffuse);
 
-            FragColor = vec4(litColor, density * uCloudOpacity);
-        }
+            // Match the planet shader's linear-to-sRGB gamma curve
+            vec3 litColor = pow(clamp(litLinear, 0.0, 1.0), vec3(1.0 / 2.2));
+            FragColor = vec4(litColor, density * uCloudOpacity);        }
         """.TrimStart();
 
 }

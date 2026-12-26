@@ -25,9 +25,9 @@ public class SimConstants
     public Vector3 CameraStartPosition { get; } = new(0f, 0f, 150.0f);
 
     // Lighting & Shader
-    public Vector3 AmbientLightColor { get; set; } = new(0.35f, 0.35f, 0.35f);
+    public Vector3 AmbientLightColor { get; set; } = new(0.03f, 0.04f, 0.07f); // Deep dark-blue space ambient
+    public float SunLightIntensity { get; set; } = 1.25f;                      // Crisp sunlit contrast
     public Vector3 SunLightColor { get; set; } = new(1.0f, 1.0f, 1.0f);
-    public float SunLightIntensity { get; set; } = 1.0f;
     public Vector3 SunLightPosition { get; set; } = new(100.0f, 0.0f, 100.0f);
     public Vector3 EmissiveColor { get; set; } = new(0.15f, 0.15f, 0.15f);
     public float EmissiveScale { get; set; } = 0.0f;
@@ -45,7 +45,7 @@ public class SimConstants
     public bool ShowCrustView { get; set; } = true;
     public PlanetViewMode ViewMode { get; set; } = PlanetViewMode.Biomes;
     public bool ShowWindVectors { get; set; } = false;
-    public bool DrawFaultLines { get; set; } = true;
+    public bool DrawFaultLines { get; set; } = false;
     public float DebugSurfaceOffset { get; set; } = 1.003f;
 
     // --- TectonicPlate Seeding & Growth ---
