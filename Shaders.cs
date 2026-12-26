@@ -33,6 +33,8 @@ public static class Shaders
         in vec3 vColor;
         in vec3 vWorldPos;
 
+        uniform sampler2D uWeatherTex;
+        uniform vec3 uCameraPos;
         uniform vec3 uAmbientLightColor;
         uniform vec3 uDirLightColor;
         uniform vec3 uDirLightDirection;
@@ -41,6 +43,8 @@ public static class Shaders
         uniform float uOpacity;
 
         out vec4 FragColor;
+
+        const float PI = 3.14159265359;
 
         float hash31(vec3 p)
         {
@@ -81,21 +85,37 @@ public static class Shaders
             vec3 n = normalize(vNormal);
             vec3 lDir = normalize(uDirLightDirection);
             vec3 dir = normalize(vWorldPos);
+            vec3 viewDir = normalize(uCameraPos - vWorldPos);
 
-            // High-frequency procedural surface grain eliminates close-up triangle faceting
+            // Surface grain to break up triangle faceting
             float grain = fbmDetail(dir * 95.0) - 0.5;
             vec3 baseCol = clamp(vColor * (1.0 + grain * 0.16), 0.0, 1.0);
 
-            // Subtle specular glint on water surfaces (where blue channel dominates)
+            // Soft cloud shadow projected slightly along sun direction
+            vec3 shadowDir = normalize(dir + lDir * 0.025);
+            float sLat = asin(clamp(shadowDir.y, -1.0, 1.0));
+            float sLon = atan(shadowDir.z, shadowDir.x);
+            vec2 sUv = vec2((sLon + PI) / (2.0 * PI), (sLat + 0.5 * PI) / PI);
+            float cloudCover = texture(uWeatherTex, sUv).r;
+            float cloudShadow = 1.0 - smoothstep(0.15, 0.85, cloudCover) * 0.45;
+
+            // Ocean specular sun glint
             float isWater = smoothstep(0.05, 0.20, vColor.b - max(vColor.r, vColor.g));
-            vec3 viewDir = normalize(-vWorldPos);
             vec3 halfVec = normalize(lDir + viewDir);
-            float spec = pow(max(dot(n, halfVec), 0.0), 32.0) * isWater * 0.25;
+            float spec = pow(max(dot(n, halfVec), 0.0), 42.0) * isWater * 0.35 * cloudShadow;
 
             float diff = max(dot(n, lDir), 0.0);
-            vec3 lighting = uAmbientLightColor + uDirLightColor * diff + uEmissive * uEmissiveScale;
-            vec3 finalColor = baseCol * lighting + uDirLightColor * spec;
+            vec3 lighting = uAmbientLightColor + (uDirLightColor * diff * cloudShadow) + (uEmissive * uEmissiveScale);
+            vec3 litColor = baseCol * lighting + uDirLightColor * spec;
 
+            // Rayleigh-style blue atmospheric rim glow on the sunlit side
+            float fresnel = pow(1.0 - max(dot(n, viewDir), 0.0), 3.2);
+            float sunSide = smoothstep(-0.25, 0.45, dot(dir, lDir));
+            vec3 atmoColor = vec3(0.28, 0.56, 1.0) * fresnel * sunSide * 0.90;
+            litColor += atmoColor;
+
+            // Linear to sRGB gamma correction
+            vec3 finalColor = pow(clamp(litColor, 0.0, 1.0), vec3(1.0 / 2.2));
             FragColor = vec4(finalColor, uOpacity);
         }
         """.TrimStart();
@@ -244,8 +264,7 @@ public static class Shaders
             curl -= dot(curl, dir) * dir;
 
             float midLatBelt = smoothstep(0.15, 0.55, abs(dir.y)) * (1.0 - smoothstep(0.75, 0.95, abs(dir.y)));
-            vec3 swirledPos = basePos + curl * (0.40 + 0.60 * midLatBelt) * sign(hemiSign + 0.001);
-
+            vec3 swirledPos = basePos + curl * (0.40 + 0.60 * midLatBelt) * hemiSign;   
             float windStretch = clamp(windSpeed * 0.035, 0.0, 0.50);
             vec3 stretchedPos = swirledPos - windDir * dot(swirledPos, windDir) * windStretch;
 
@@ -292,10 +311,17 @@ public static class Shaders
             float field1 = sampleCloudField(dir, angularDisplacement * phase1, windDir, windSpeed, hemiSign);
             float cloudStructure = mix(field0, field1, blend);
 
-            // Carve natural cumulonimbus clusters, frontal arcs & wispy cirrus out of smooth simCover
-            float threshold = mix(0.86, 0.25, simCover);
-            float density = smoothstep(threshold - 0.13, threshold + 0.21, cloudStructure) * smoothstep(0.08, 0.34, simCover);
-            if (density <= 0.02) discard;
+            // Carve softer cumulonimbus clusters, frontal arcs & wispy cirrus out of smooth simCover
+            float threshold = mix(0.78, 0.22, simCover);
+            float rawDensity = smoothstep(threshold - 0.18, threshold + 0.30, cloudStructure);
+            float coverFade = smoothstep(0.05, 0.40, simCover);
+            float density = rawDensity * coverFade;
+
+            // Keep thin wispy clouds translucent, let storm cells reach full opacity
+            float alphaWeight = mix(0.45, 1.0, smoothstep(0.25, 0.85, precipRate + simCover * 0.5));
+            density *= alphaWeight;
+
+            if (density <= 0.015) discard;
 
             vec3 brightCloud = vec3(0.98, 0.99, 1.0);
             vec3 stormCloud  = vec3(0.60, 0.64, 0.72);

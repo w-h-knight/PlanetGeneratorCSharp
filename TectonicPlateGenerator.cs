@@ -615,10 +615,14 @@ public static class TectonicPlateGenerator
                 }
             }
 
-            // 2. Integrate Plate Angular Velocities (Torque / Moment of Inertia + Mantle Damping)
+            // 2. Integrate Plate Angular Velocities (latitude-weighted inertia + mantle damping)
             for (int p = 0; p < plateCount; p++)
             {
-                float inertia = MathF.Max(50f, plates[p].Faces.Count * 0.25f);
+                Vector3 pDir = Vector3.Normalize(plates[p].Position);
+                // Distance from rotation axis approximates equatorial vs. polar moment of inertia
+                float axisDistSq = MathF.Max(0.25f, pDir.X * pDir.X + pDir.Z * pDir.Z);
+                float inertia = MathF.Max(50f, plates[p].Faces.Count * 0.25f * axisDistSq);
+
                 plates[p].AngularVelocity += (plateTorques[p] / inertia) * dt;
                 plates[p].AngularVelocity *= constants.MantleDamping;
 
@@ -639,7 +643,6 @@ public static class TectonicPlateGenerator
                 {
                     if (elev >= -0.10f)
                     {
-                        // Shallow continental shelf: gently smooth with same-plate neighbors so shelves taper naturally
                         float neighborAvg = 0f;
                         int validNeighbors = 0;
                         for (int e = 0; e < 3; e++)
@@ -652,16 +655,33 @@ public static class TectonicPlateGenerator
                             }
                         }
                         if (validNeighbors > 0)
-                        {
                             elev = float.Lerp(elev, neighborAvg / validNeighbors, 0.08f);
-                        }
                     }
-                    else if (elev > -0.75f)
+                    else if (elev > -0.82f)
                     {
-                        // Deep ocean basin: young mid-ocean ridges cool and subside toward abyssal depth
-                        elev -= constants.SeafloorCoolingRate * dt * (elev + 0.85f);
+                        // Thermal subsidence slows down as seafloor approaches abyssal depth
+                        float coolingTerm = MathF.Sqrt(MathF.Max(0.01f, elev + 0.85f));
+                        elev -= constants.SeafloorCoolingRate * dt * coolingTerm * 0.65f;
                     }
                 }
+                else if (elev > 0.05f && constants.ErosionRate > 0f)
+                {
+                    // Apply continental peak erosion toward base lowland elevation
+                    float neighborAvg = 0f;
+                    int validNeighbors = 0;
+                    for (int e = 0; e < 3; e++)
+                    {
+                        int adj = mesh.AdjacentFaces[faceIdx * 3 + e];
+                        if (adj >= 0)
+                        {
+                            neighborAvg += nextElev[adj];
+                            validNeighbors++;
+                        }
+                    }
+                    float localSlope = validNeighbors > 0 ? MathF.Max(0f, elev - (neighborAvg / validNeighbors)) : elev * 0.2f;
+                    elev -= (constants.ErosionRate * dt * (0.35f * elev + 1.5f * localSlope));
+                }
+
                 mesh.FaceElevation[faceIdx] = Math.Clamp(elev, -1.0f, 1.0f);
             }
         }

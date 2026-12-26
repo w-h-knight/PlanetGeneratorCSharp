@@ -28,6 +28,7 @@ public class WeatherSimulationEngine
     private const float AirDensityKgM3 = 1.225f;
     private const float WaterDensityKgM3 = 1000.0f;
     private const float DryAdiabaticLapseCPerKm = 9.8f;
+    private const float MoistAdiabaticLapseCPerKm = 6.0f; // Latent heat release once saturated
     private const float AtmosphericScaleHeightM = 8000.0f;
     private const float VaporScaleHeightM = 2400.0f;
     private const float BulkTransferCoeffOcean = 1.2e-3f;          // Standard meteorological C_E
@@ -116,6 +117,7 @@ public class WeatherSimulationEngine
     // Precomputed Face-to-Grid UV coordinates for fast bilinear projection
     private float[] _faceGridU = [];
     private float[] _faceGridV = [];
+
 
     public void Initialize(PlanetMesh mesh, PlanetClimateBaseline climate, SimConstants constants, double startHour = 12.0)
     {
@@ -213,37 +215,38 @@ public class WeatherSimulationEngine
             float cosLat = _gridCosLat[y];
             float sinLat = _gridSinLat[y];
             float dxMeters = MathF.Max(5000f, planetRadiusMeters * cosLat * dLonRad);
-
             // Seasonal shift of Hadley/Ferrel/Polar cells
             float effLat = lat - solarDeclinationRad * 0.38f;
             float absEffDeg = MathF.Abs(effLat) * (180f / MathF.PI);
-            float hemiSign = effLat >= 0f ? 1f : -1f;
+            // Smooth transition across the equator instead of a hard -1 / +1 flip
+            float hemiSign = MathF.Tanh(effLat * 6.0f);
 
-            // Smooth 3-cell zonal & meridional wind profile (m/s)
-            float zonalBg;
-            float meridBg;
-            if (absEffDeg < 30f)
-            {
-                float t = absEffDeg / 30f;
-                zonalBg = -MathF.Sin(t * MathF.PI * 0.85f + 0.20f) * 11.5f; // Easterly Trade Winds
-                meridBg = -hemiSign * MathF.Sin(t * MathF.PI) * 3.8f;       // Converges toward ITCZ
-            }
-            else if (absEffDeg < 62f)
-            {
-                float t = (absEffDeg - 30f) / 32f;
-                zonalBg = MathF.Sin(t * MathF.PI) * 16.5f;                  // Mid-latitude Jet / Westerlies
-                meridBg = hemiSign * MathF.Sin(t * MathF.PI) * 3.2f;        // Poleward Ferrel flow
-            }
-            else
-            {
-                float t = Math.Clamp((absEffDeg - 62f) / 28f, 0f, 1f);
-                zonalBg = -MathF.Sin(t * MathF.PI * 0.85f) * 8.0f;          // Polar Easterlies
-                meridBg = -hemiSign * MathF.Sin(t * MathF.PI) * 2.5f;
-            }
-            // Coriolis + smooth equatorial Rayleigh drag
+            // Continuous 3-cell zonal & meridional wind profile (no hard cutoffs at 30° or 62°)
+            // sin(3 * effLat) naturally produces:
+            //   - 0 at the equator (calm doldrums)
+            //   - Easterly Trade Winds peaking around ~15–20°
+            //   - 0 around ~30° (calm horse latitudes)
+            //   - Westerlies peaking around ~45–50°
+            //   - 0 around ~60° (subpolar low transition)
+            //   - Polar Easterlies peaking around ~75°
+            float absEffRad = MathF.Abs(effLat);
+            float cosEnv = MathF.Cos(absEffRad); // smoothly goes to 0 at the poles
+
+            // Zonal wind: easterly (-), westerly (+), easterly (-)
+            float zonalBg = -MathF.Sin(3.0f * absEffRad) * cosEnv * 14.5f;
+
+            // Boost mid-latitude westerlies slightly (since Ferrel/jet stream is stronger than polar easterlies)
+            float jetBoost = MathF.Exp(-MathF.Pow((absEffRad - 0.80f) / 0.25f, 2f)) * 5.0f;
+            zonalBg += jetBoost;
+
+            // Meridional wind: smooth continuous 3-cell overturning (converges gently toward ITCZ, diverges at 30°)
+            float meridBg = -MathF.Sin(3.0f * effLat) * MathF.Cos(effLat) * 1.4f;
+            
+            // Coriolis + gentle equatorial Rayleigh drag (no hard wall at lat = 0)
             float latAbs = MathF.Abs(lat);
-            float eqDrag = 1.0e-4f * MathF.Exp(-MathF.Pow(latAbs / 0.20f, 2f));
+            float eqDrag = 2.0e-5f * MathF.Exp(-MathF.Pow(latAbs / 0.35f, 2f));
             float f = 2.0f * omegaRadPerSec * sinLat;
+
             int yN = Math.Min(GridHeight - 1, y + 1);
             int yS = Math.Max(0, y - 1);
             for (int x = 0; x < GridWidth; x++)
@@ -357,8 +360,10 @@ public class WeatherSimulationEngine
             float cosLat = _gridCosLat[y];
             float sinLat = _gridSinLat[y];
             float dxMeters = MathF.Max(5000f, planetRadiusMeters * cosLat * dLonRad);
-            float beta = (2.0f * omegaRadPerSec * cosLat) / planetRadiusMeters; // Planetary Rossby beta parameter
-            float hemiSign = lat >= 0f ? 1f : -1f;
+            // Planetary Rossby beta parameter
+            float beta = (2.0f * omegaRadPerSec * cosLat) / planetRadiusMeters;
+            // Smooth transition across the equator
+            float hemiSign = MathF.Tanh(lat * 6.0f);
             int yN = Math.Min(GridHeight - 1, y + 1);
             int yS = Math.Max(0, y - 1);
             for (int x = 0; x < GridWidth; x++)
@@ -419,14 +424,17 @@ public class WeatherSimulationEngine
                     _gridWetness[idx] = MathF.Max(0f, _gridWetness[idx] - evapKgM2 * 0.02f);
                 }
                 // 4. Continuity Vertical Lift + Orographic Slope Lift + Cyclonic Uplift
-                float dynamicLiftKm = Math.Clamp((-divV * AtmosphericScaleHeightM * 2400.0f) / 1000.0f, -0.75f, 1.35f);
+                float dynamicLiftKm = Math.Clamp((-divV * AtmosphericScaleHeightM * 400.0f) / 1000.0f, -0.35f, 0.45f);
                 float slopeGrade = constants.MaxElevationKm / MathF.Max(1f, constants.PhysicalRadiusKm);
                 float orographicLiftKm = !isOcean
                     ? Math.Clamp((u * _gridSlopeEast[idx] + v * _gridSlopeNorth[idx]) * slopeGrade * 6500.0f / 1000.0f, -0.55f, 1.85f)
                     : 0f;
                 float cycloneLiftKm = (1013.25f - _gridPressureHpa[idx]) * 0.036f;
                 float netLiftKm = dynamicLiftKm + orographicLiftKm + cycloneLiftKm;
-                float parcelTempC = tempC - netLiftKm * DryAdiabaticLapseCPerKm;
+
+                // Blend from dry (9.8 C/km) to moist (6.0 C/km) adiabatic lapse rate when clouds are present
+                float effLapse = float.Lerp(DryAdiabaticLapseCPerKm, MoistAdiabaticLapseCPerKm, _gridCloudCover[idx]);
+                float parcelTempC = tempC - netLiftKm * effLapse;
                 float parcelSatKgM2 = ComputeSaturationColumnKgM2(parcelTempC, _gridPressureHpa[idx]);
                 // 5. Saturation Adjustment (Condensation & Sub-cloud Evaporation)
                 float excessVapor = incomingVapor - parcelSatKgM2;
@@ -485,8 +493,32 @@ public class WeatherSimulationEngine
         // -------------------------------------------------------------------------
         // PASS 4: Project 512x256 Grid Smoothly Back Onto Icosphere Faces & Telemetry
         // -------------------------------------------------------------------------
-        ProjectGridToFaces(mesh);
-        sw.Stop();
+        // Smooth out single-cell checkerboard noise in cloud cover & vorticity
+        float[] smoothedCloud = new float[GridCount];
+        float[] smoothedVort = new float[GridCount];
+        for (int y = 0; y < GridHeight; y++)
+        {
+            int yN = Math.Min(GridHeight - 1, y + 1);
+            int yS = Math.Max(0, y - 1);
+            for (int x = 0; x < GridWidth; x++)
+            {
+                int xE = (x + 1) & (GridWidth - 1);
+                int xW = (x - 1 + GridWidth) & (GridWidth - 1);
+                int idx = y * GridWidth + x;
+
+                float cAvg = (_gridCloudCover[y * GridWidth + xE] + _gridCloudCover[y * GridWidth + xW] +
+                              _gridCloudCover[yN * GridWidth + x] + _gridCloudCover[yS * GridWidth + x]) * 0.25f;
+                float vAvg = (_gridVorticity[y * GridWidth + xE] + _gridVorticity[y * GridWidth + xW] +
+                              _gridVorticity[yN * GridWidth + x] + _gridVorticity[yS * GridWidth + x]) * 0.25f;
+
+                smoothedCloud[idx] = float.Lerp(_gridCloudCover[idx], cAvg, 0.50f);
+                smoothedVort[idx] = float.Lerp(_gridVorticity[idx], vAvg, 0.25f);
+            }
+        }
+        Array.Copy(smoothedCloud, _gridCloudCover, GridCount);
+        Array.Copy(smoothedVort, _gridVorticity, GridCount);
+
+        ProjectGridToFaces(mesh); sw.Stop();
         LastTickMs = sw.Elapsed.TotalMilliseconds;
     }
     private void BuildSphericalGridGeometry()
@@ -622,10 +654,9 @@ public class WeatherSimulationEngine
                 int idx = y * GridWidth + x;
                 float lon = _gridLon[x];
                 bool isOcean = _gridElevation[idx] < 0f;
-                float eddy = (MathF.Sin(4f * lon + phase1) + 0.6f * MathF.Cos(6f * lon - phase2)) * midLatWaveEnv;
-                _gridVorticity[idx] = eddy * 2.2e-5f;
-                _gridPressureHpa[idx] = 1013.25f - eddy * 6.0f;
-                float tempC = _gridBaseTempC[idx];
+                float eddy = (MathF.Sin(2f * lon + phase1) * 0.4f + MathF.Cos(3f * lon - phase2) * 0.3f) * midLatWaveEnv;
+                _gridVorticity[idx] = eddy * 0.8e-5f;
+                _gridPressureHpa[idx] = 1013.25f - eddy * 2.5f; float tempC = _gridBaseTempC[idx];
                 _gridTempC[idx] = tempC;
                 float sat = ComputeSaturationColumnKgM2(tempC, _gridPressureHpa[idx]);
                 float initRh = isOcean ? 0.76f : 0.45f;
